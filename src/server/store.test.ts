@@ -5,10 +5,21 @@ import { MAIN_SCOPE, prScope } from "../shared/format.ts";
 import type { LoadedOwner } from "./config.ts";
 import { openMongoStore } from "./db/mongo.ts";
 import { openPostgres } from "./db/postgres.ts";
-import { openSqlStore } from "./db/sql.ts";
+import { createLazyRemoteStore, remoteStorageLabel } from "./db/remote.ts";
 import { openNodeSqlite } from "./db/sqlite.ts";
 import type { CloseableFirnStore, CommitRecord } from "./db.ts";
-import { TOUCH_THROTTLE_SECONDS } from "./db.ts";
+import { TOUCH_THROTTLE_SECONDS, openSqlStore } from "./db.ts";
+
+function withMongoDbName(rawUrl: string, dbName: string): string {
+  const queryStart = rawUrl.indexOf("?");
+  const base = queryStart === -1 ? rawUrl : rawUrl.slice(0, queryStart);
+  const query = queryStart === -1 ? "" : rawUrl.slice(queryStart);
+  const schemeEnd = base.indexOf("://");
+  const slash = base.indexOf("/", schemeEnd + 3);
+  const authority = slash === -1 ? base : base.slice(0, slash);
+
+  return `${authority}/${dbName}${query}`;
+}
 
 const backends: { name: string; open: () => Promise<CloseableFirnStore> }[] = [
   ...(process.env.FIRN_TEST_MONGODB_URL
@@ -16,17 +27,26 @@ const backends: { name: string; open: () => Promise<CloseableFirnStore> }[] = [
         {
           name: "mongodb",
           open: async () => {
-            const url = new URL(process.env.FIRN_TEST_MONGODB_URL!);
-            url.pathname = `/firn_test_${new ObjectId().toHexString()}`;
-            const store = openMongoStore(url.toString());
-            await store.migrate();
+            const dbName = `firn_test_${new ObjectId().toHexString()}`;
+            const testUrl = withMongoDbName(
+              process.env.FIRN_TEST_MONGODB_URL!,
+              dbName,
+            );
+            const store = openMongoStore(testUrl);
+            try {
+              await store.migrate();
+            } catch (error) {
+              await store.close();
+
+              throw error;
+            }
 
             return {
               ...store,
               close: async () => {
-                const client = new MongoClient(url.toString());
+                const client = new MongoClient(testUrl);
                 try {
-                  await client.db(url.pathname.slice(1)).dropDatabase();
+                  await client.db(dbName).dropDatabase();
                 } finally {
                   await client.close();
                   await store.close();
@@ -52,11 +72,17 @@ const backends: { name: string; open: () => Promise<CloseableFirnStore> }[] = [
           name: "postgres",
           open: async () => {
             const executor = openPostgres(process.env.FIRN_TEST_POSTGRES_URL!);
-            await executor.run(
-              "DROP TABLE IF EXISTS store_paths, blobs, pr_scopes, _firn_migrations CASCADE",
-            );
             const store = openSqlStore(executor);
-            await store.migrate();
+            try {
+              await executor.run(
+                "DROP TABLE IF EXISTS store_paths, blobs, pr_scopes, _firn_migrations CASCADE",
+              );
+              await store.migrate();
+            } catch (error) {
+              await store.close();
+
+              throw error;
+            }
 
             return store;
           },
@@ -101,22 +127,69 @@ const record = (
   ...changes,
 });
 
+describe("remote store helpers", () => {
+  it("recognizes supported DATABASE_URL schemes and rejects unknown ones", () => {
+    expect(remoteStorageLabel("postgres://localhost/firn")).toBe("postgres");
+    expect(remoteStorageLabel("POSTGRESQL://localhost/firn")).toBe("postgres");
+    expect(remoteStorageLabel("mongodb://localhost:27017/firn")).toBe(
+      "mongodb",
+    );
+    expect(remoteStorageLabel("mongodb+srv://cluster.example.net/firn")).toBe(
+      "mongodb",
+    );
+    expect(() => remoteStorageLabel("mysql://localhost/firn")).toThrow(
+      /DATABASE_URL must use/,
+    );
+    expect(() => remoteStorageLabel("not-a-url")).toThrow(
+      /DATABASE_URL must use/,
+    );
+  });
+
+  it("accepts multi-host MongoDB replica set URIs without failing URL parsing", async () => {
+    const store = openMongoStore(
+      "mongodb://host1:27017,host2:27017/firn?replicaSet=rs0",
+      1,
+    );
+    await store.close();
+  });
+
+  it("lazy remote store validates scheme up front and closes cleanly when unused", async () => {
+    expect(() => createLazyRemoteStore("sqlite://foo")).toThrow(
+      /DATABASE_URL must use/,
+    );
+
+    const lazy = createLazyRemoteStore("postgres://127.0.0.1:1/firn", 1);
+
+    await expect(lazy.close()).resolves.toBeUndefined();
+  });
+});
+
 describe.each(backends)("$name store", ({ open }) => {
-  let db: CloseableFirnStore;
+  let db: CloseableFirnStore | undefined;
 
   beforeEach(async () => {
     db = await open();
   });
 
   afterEach(async () => {
-    await db.close();
+    await db?.close();
+    db = undefined;
   });
 
   it("resolves scopes and throttles access updates", async () => {
+    const store = db!;
     const scope = prScope("alice", "repo", 7);
 
+    await expect(store.commitEntries([])).resolves.toBe(0);
+    await expect(store.existingStoreHashes(MAIN_SCOPE, [])).resolves.toEqual(
+      new Set(),
+    );
+    await expect(store.cacheBlobVersionIds([])).resolves.toBe(0);
+    await expect(store.listOwnerSummaries([])).resolves.toEqual([]);
+    await expect(store.evictExpiredPrScopes(200, false)).resolves.toBe(0);
+
     await expect(
-      db.commitEntries([
+      store.commitEntries([
         record("main"),
         record("same"),
         record("same", {
@@ -128,7 +201,7 @@ describe.each(backends)("$name store", ({ open }) => {
       ]),
     ).resolves.toBe(4);
     await expect(
-      db.existingStoreHashes(MAIN_SCOPE, [
+      store.existingStoreHashes(MAIN_SCOPE, [
         "main",
         "same",
         "only-pr",
@@ -136,46 +209,78 @@ describe.each(backends)("$name store", ({ open }) => {
       ]),
     ).resolves.toEqual(new Set(["main", "same"]));
     await expect(
-      db.existingStoreHashes(scope, ["main", "same", "only-pr", "missing"]),
+      store.existingStoreHashes(scope, ["main", "same", "only-pr", "missing"]),
     ).resolves.toEqual(new Set(["main", "only-pr", "same"]));
 
-    const overlay = await db.getNarInfo(scope, "same");
+    const overlay = await store.getNarInfo(scope, "same");
 
     expect(overlay?.blobDigest).toBe("overlay");
-    expect((await db.getNarInfo(MAIN_SCOPE, "same"))?.blobDigest).toBe(
+    expect((await store.getNarInfo(MAIN_SCOPE, "same"))?.blobDigest).toBe(
       "blob-same",
     );
     await expect(
-      db.getBlobForDownload(MAIN_SCOPE, "overlay"),
+      store.getBlobForDownload(MAIN_SCOPE, "overlay"),
     ).resolves.toBeNull();
-    expect((await db.getBlobForDownload(scope, "overlay"))?.blobDigest).toBe(
+    expect((await store.getBlobForDownload(scope, "overlay"))?.blobDigest).toBe(
       "overlay",
     );
-    expect((await db.getBlobForDownload(scope, "blob-main"))?.blobDigest).toBe(
-      "blob-main",
+    expect(
+      (await store.getBlobForDownload(scope, "blob-main"))?.blobDigest,
+    ).toBe("blob-main");
+
+    await store.touchAccessedThrottled(
+      overlay!.id,
+      100 + TOUCH_THROTTLE_SECONDS,
     );
 
-    await db.touchAccessedThrottled(overlay!.id, 100 + TOUCH_THROTTLE_SECONDS);
+    expect((await store.getNarInfo(scope, "same"))?.lastAccessedAt).toBe(100);
 
-    expect((await db.getNarInfo(scope, "same"))?.lastAccessedAt).toBe(100);
-
-    await db.touchAccessedThrottled(overlay!.id, 101 + TOUCH_THROTTLE_SECONDS);
-
-    expect((await db.getNarInfo(scope, "same"))?.lastAccessedAt).toBe(
+    await store.touchAccessedThrottled(
+      overlay!.id,
       101 + TOUCH_THROTTLE_SECONDS,
     );
-    await expect(db.deletePrScope("alice", "repo", 7)).resolves.toBe(2);
-    expect((await db.getNarInfo(scope, "same"))?.blobDigest).toBe("blob-same");
+
+    expect((await store.getNarInfo(scope, "same"))?.lastAccessedAt).toBe(
+      101 + TOUCH_THROTTLE_SECONDS,
+    );
+    await expect(store.deletePrScope("alice", "repo", 7)).resolves.toBe(2);
+    expect((await store.getNarInfo(scope, "same"))?.blobDigest).toBe(
+      "blob-same",
+    );
+  });
+
+  it("updates nullable deriver and clears gc_blocked on re-commit", async () => {
+    const store = db!;
+    await store.commitEntries([record("a", { deriver: null })]);
+
+    expect((await store.getNarInfo(MAIN_SCOPE, "a"))?.deriver).toBeNull();
+
+    await store.commitEntries([record("a", { deriver: "a.drv" })]);
+
+    expect((await store.getNarInfo(MAIN_SCOPE, "a"))?.deriver).toBe("a.drv");
+
+    await store.commitEntries([record("a", { deriver: null })]);
+
+    expect((await store.getNarInfo(MAIN_SCOPE, "a"))?.deriver).toBeNull();
+
+    const blob = (await store.getBlobForDownload(MAIN_SCOPE, "blob-a"))!;
+    await store.markBlobGcBlocked(blob.id, "blocked");
+    await store.commitEntries([record("a")]);
+
+    await expect(store.listOwnerSummaries([owner])).resolves.toMatchObject([
+      { name: "alice", blocked_blobs: [] },
+    ]);
   });
 
   it("evicts expired PRs and stale paths while keeping live closures", async () => {
+    const store = db!;
     const scope = prScope("alice", "repo", 7);
     const dep = "1".repeat(32);
     const middle = "2".repeat(32);
     const old = "3".repeat(32);
     const live = "4".repeat(32);
     const pr = "5".repeat(32);
-    await db.commitEntries([
+    await store.commitEntries([
       record(dep),
       record(middle, { references: [`${dep}-package`] }),
       record(old),
@@ -183,44 +288,45 @@ describe.each(backends)("$name store", ({ open }) => {
       record(pr, { scope, prInfo: { repo: "repo", number: 7 } }),
     ]);
 
-    await expect(db.listPrScopes("alice")).resolves.toMatchObject([
+    await expect(store.listPrScopes("alice")).resolves.toMatchObject([
       { repo: "repo", pr_number: 7, path_count: 1 },
     ]);
-    await expect(db.cacheStats()).resolves.toEqual({
+    await expect(store.cacheStats()).resolves.toEqual({
       mainPaths: 4,
       prPaths: 1,
       activePrs: 1,
     });
-    await expect(db.listOwnerSummaries([owner])).resolves.toMatchObject([
+    await expect(store.listOwnerSummaries([owner])).resolves.toMatchObject([
       { name: "alice", active_prs: 1, total_blobs: 5 },
     ]);
-    await expect(db.evictExpiredPrScopes(200, true)).resolves.toBe(1);
-    await expect(db.getNarInfo(scope, pr)).resolves.not.toBeNull();
-    await expect(db.evictExpiredPrScopes(200, false)).resolves.toBe(1);
-    await expect(db.listPrScopes(null)).resolves.toEqual([]);
-    await expect(db.evictStaleMainPaths(200, true)).resolves.toBe(1);
-    await expect(db.evictStaleMainPaths(200, false)).resolves.toBe(1);
-    await expect(db.getNarInfo(MAIN_SCOPE, dep)).resolves.not.toBeNull();
-    await expect(db.getNarInfo(MAIN_SCOPE, middle)).resolves.not.toBeNull();
-    await expect(db.getNarInfo(MAIN_SCOPE, old)).resolves.toBeNull();
+    await expect(store.evictExpiredPrScopes(200, true)).resolves.toBe(1);
+    await expect(store.getNarInfo(scope, pr)).resolves.not.toBeNull();
+    await expect(store.evictExpiredPrScopes(200, false)).resolves.toBe(1);
+    await expect(store.listPrScopes(null)).resolves.toEqual([]);
+    await expect(store.evictStaleMainPaths(200, true)).resolves.toBe(1);
+    await expect(store.evictStaleMainPaths(200, false)).resolves.toBe(1);
+    await expect(store.getNarInfo(MAIN_SCOPE, dep)).resolves.not.toBeNull();
+    await expect(store.getNarInfo(MAIN_SCOPE, middle)).resolves.not.toBeNull();
+    await expect(store.getNarInfo(MAIN_SCOPE, old)).resolves.toBeNull();
   });
 
   it("tracks unreferenced and blocked blobs, versions, and owner totals", async () => {
-    await db.commitEntries([record("a"), record("b"), record("c")]);
-    const live = await db.getBlobForDownload(MAIN_SCOPE, "blob-a");
+    const store = db!;
+    await store.commitEntries([record("a"), record("b"), record("c")]);
+    const live = await store.getBlobForDownload(MAIN_SCOPE, "blob-a");
 
-    await expect(db.deleteBlobIfUnreferenced(live!.id)).resolves.toBeFalsy();
+    await expect(store.deleteBlobIfUnreferenced(live!.id)).resolves.toBeFalsy();
     await expect(
-      db.cacheBlobVersionIds([{ blobId: live!.id, versionId: 42 }]),
+      store.cacheBlobVersionIds([{ blobId: live!.id, versionId: 42 }]),
     ).resolves.toBe(1);
     await expect(
-      db.cacheBlobVersionIds([{ blobId: live!.id, versionId: 42 }]),
+      store.cacheBlobVersionIds([{ blobId: live!.id, versionId: 42 }]),
     ).resolves.toBe(0);
     expect(
-      (await db.getBlobForDownload(MAIN_SCOPE, "blob-a"))?.ghcrVersionId,
+      (await store.getBlobForDownload(MAIN_SCOPE, "blob-a"))?.ghcrVersionId,
     ).toBe(42);
     await expect(
-      db.deleteStorePaths({
+      store.deleteStorePaths({
         ownerId: "alice",
         scope: MAIN_SCOPE,
         storeHash: "b",
@@ -228,7 +334,7 @@ describe.each(backends)("$name store", ({ open }) => {
       }),
     ).resolves.toBe(1);
     await expect(
-      db.deleteStorePaths({
+      store.deleteStorePaths({
         ownerId: null,
         scope: null,
         storeHash: "c",
@@ -236,26 +342,28 @@ describe.each(backends)("$name store", ({ open }) => {
       }),
     ).resolves.toBe(1);
 
-    const blobs = await db.listUnreferencedBlobs("alice");
+    const blobs = await store.listUnreferencedBlobs("alice");
     const blocked = blobs.find((blob) => blob.blobDigest === "blob-b")!;
     const removable = blobs.find((blob) => blob.blobDigest === "blob-c")!;
-    await db.markBlobGcBlocked(blocked.id, "blocked");
+    await store.markBlobGcBlocked(blocked.id, "blocked");
 
     expect(
-      (await db.listUnreferencedBlobs("alice")).map((blob) => blob.blobDigest),
+      (await store.listUnreferencedBlobs("alice")).map(
+        (blob) => blob.blobDigest,
+      ),
     ).toEqual(["blob-c"]);
     await expect(
-      db.deleteBlobIfUnreferenced(removable.id),
+      store.deleteBlobIfUnreferenced(removable.id),
     ).resolves.toBeTruthy();
-    await expect(db.listKnownManifestsByPackage("alice")).resolves.toEqual(
+    await expect(store.listKnownManifestsByPackage("alice")).resolves.toEqual(
       new Map([["cache", new Set(["manifest-a", "manifest-b"])]]),
     );
-    await expect(db.cacheStats()).resolves.toEqual({
+    await expect(store.cacheStats()).resolves.toEqual({
       mainPaths: 1,
       prPaths: 0,
       activePrs: 0,
     });
-    await expect(db.listOwnerSummaries([owner])).resolves.toMatchObject([
+    await expect(store.listOwnerSummaries([owner])).resolves.toMatchObject([
       {
         name: "alice",
         active_prs: 0,
@@ -267,10 +375,15 @@ describe.each(backends)("$name store", ({ open }) => {
     ]);
   });
 
-  it("filters, sorts, limits, and deletes store paths", async () => {
+  it("filters, sorts, limits, and deletes store paths with literal query matching", async () => {
+    const store = db!;
     const scope = prScope("alice", "repo", 1);
-    await db.commitEntries([
-      record("a", { storePath: "/nix/store/a-Alpha", fileSize: 20, now: 100 }),
+    await store.commitEntries([
+      record("a", {
+        storePath: "/nix/store/a-Alpha_100%",
+        fileSize: 20,
+        now: 100,
+      }),
       record("b", { storePath: "/nix/store/b-BETA", fileSize: 10, now: 200 }),
       record("c", { ownerId: "bob", fileSize: 30, now: 300 }),
       record("d", {
@@ -282,39 +395,58 @@ describe.each(backends)("$name store", ({ open }) => {
     ]);
 
     expect(
-      (await db.listStorePaths("alice", MAIN_SCOPE, 10, "ALP")).map(
+      (await store.listStorePaths(null, null, 2)).map(
         (item) => item.store_path,
       ),
-    ).toEqual(["/nix/store/a-Alpha"]);
+    ).toEqual(["/nix/store/d-package", "/nix/store/c-package"]);
     expect(
-      (await db.listStorePaths("alice", MAIN_SCOPE, 1, null, "accessed")).map(
+      (await store.listStorePaths("alice", MAIN_SCOPE, 10, "ALP")).map(
         (item) => item.store_path,
       ),
+    ).toEqual(["/nix/store/a-Alpha_100%"]);
+    // Underscore and percent match literally across SQL and MongoDB backends.
+    expect(
+      (await store.listStorePaths("alice", MAIN_SCOPE, 10, "alpha_100%")).map(
+        (item) => item.store_path,
+      ),
+    ).toEqual(["/nix/store/a-Alpha_100%"]);
+    await expect(
+      store.listStorePaths("alice", MAIN_SCOPE, 10, "_"),
+    ).resolves.toHaveLength(1);
+    await expect(
+      store.listStorePaths("alice", MAIN_SCOPE, 10, "%"),
+    ).resolves.toHaveLength(1);
+    expect(
+      (
+        await store.listStorePaths("alice", MAIN_SCOPE, 1, null, "accessed")
+      ).map((item) => item.store_path),
     ).toEqual(["/nix/store/b-BETA"]);
     expect(
-      (await db.listStorePaths("alice", MAIN_SCOPE, 10, null, "size")).map(
+      (await store.listStorePaths("alice", MAIN_SCOPE, 10, null, "size")).map(
         (item) => item.store_path,
       ),
-    ).toEqual(["/nix/store/a-Alpha", "/nix/store/b-BETA"]);
+    ).toEqual(["/nix/store/a-Alpha_100%", "/nix/store/b-BETA"]);
     expect(
-      (await db.listStorePaths("alice", scope, 10)).map(
+      (await store.listStorePaths("alice", scope, 10)).map(
         (item) => item.store_path,
       ),
     ).toEqual(["/nix/store/d-package"]);
     await expect(
-      db.deleteStorePaths({
+      store.deleteStorePaths({
         ownerId: "alice",
         scope: MAIN_SCOPE,
         storeHash: null,
         query: "beta",
       }),
     ).resolves.toBe(1);
-    await expect(db.getNarInfo(MAIN_SCOPE, "b")).resolves.toBeNull();
-    await expect(db.getNarInfo(MAIN_SCOPE, "c")).resolves.not.toBeNull();
+    await expect(store.getNarInfo(MAIN_SCOPE, "b")).resolves.toBeNull();
+    await expect(store.getNarInfo(MAIN_SCOPE, "c")).resolves.not.toBeNull();
   });
 
   it("applies migrations idempotently", async () => {
-    await expect(db.migrate()).resolves.toEqual([]);
-    await expect(db.migrate()).resolves.toEqual([]);
+    const store = db!;
+
+    await expect(store.migrate()).resolves.toEqual([]);
+    await expect(store.migrate()).resolves.toEqual([]);
   });
 });

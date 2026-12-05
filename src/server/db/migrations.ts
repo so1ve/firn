@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { unixNow } from "../../shared/nix-format.ts";
-import type { SqlDatabase } from "./sql.ts";
+import type { SqlDatabase } from "../db.ts";
 
 export interface Migration {
   name: string;

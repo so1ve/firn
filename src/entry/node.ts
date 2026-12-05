@@ -10,9 +10,9 @@ import { createApp } from "../server/app.ts";
 import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
 import { openRemoteStore, remoteStorageLabel } from "../server/db/remote.ts";
-import { openSqlStore } from "../server/db/sql.ts";
 import { openNodeSqlite } from "../server/db/sqlite.ts";
 import type { CloseableFirnStore } from "../server/db.ts";
+import { openSqlStore } from "../server/db.ts";
 import { runGc } from "../server/gc.ts";
 import { log } from "../server/log.ts";
 import { errorMessage } from "../shared/format.ts";
@@ -128,50 +128,56 @@ export async function startNodeServer(
   const config = await loadConfig(env, { defaultMaxGcSubrequests: 10_000 });
   const { db, storage } = await openDatabaseFromResolvedEnv(options, env);
 
-  const applied = await db.migrate();
-  if (applied.length > 0) {
-    log.info("applied database migrations", { applied });
-  }
-
-  const app = new Hono();
-  const staticHandler = serveStatic({ root: DEFAULT_PUBLIC_DIR });
-  for (const assetPath of STATIC_ASSET_PATHS) {
-    app.use(assetPath, staticHandler);
-  }
-  app.route(
-    "/",
-    createApp(() => ({ db, config })),
-  );
-
   let gcTimer: ReturnType<typeof setInterval> | undefined;
-  let gcInFlight = false;
-  if (gcIntervalMinutes > 0) {
-    gcTimer = setInterval(() => {
-      if (gcInFlight) {
-        return;
-      }
-      gcInFlight = true;
-      void runGc(db, config, false)
-        .catch((error: unknown) => {
-          log.error("scheduled GC failed", {
-            error: errorMessage(error),
-          });
-        })
-        .finally(() => {
-          gcInFlight = false;
-        });
-    }, gcIntervalMinutes * 60_000);
-    gcTimer.unref();
-  }
+  let server: ReturnType<typeof serve>;
+  try {
+    const applied = await db.migrate();
+    if (applied.length > 0) {
+      log.info("applied database migrations", { applied });
+    }
 
-  const server = await new Promise<ReturnType<typeof serve>>(
-    (resolve, reject) => {
+    const app = new Hono();
+    const staticHandler = serveStatic({ root: DEFAULT_PUBLIC_DIR });
+    for (const assetPath of STATIC_ASSET_PATHS) {
+      app.use(assetPath, staticHandler);
+    }
+    app.route(
+      "/",
+      createApp(() => ({ db, config })),
+    );
+
+    let gcInFlight = false;
+    if (gcIntervalMinutes > 0) {
+      gcTimer = setInterval(() => {
+        if (gcInFlight) {
+          return;
+        }
+        gcInFlight = true;
+        void runGc(db, config, false)
+          .catch((error: unknown) => {
+            log.error("scheduled GC failed", {
+              error: errorMessage(error),
+            });
+          })
+          .finally(() => {
+            gcInFlight = false;
+          });
+      }, gcIntervalMinutes * 60_000);
+      gcTimer.unref();
+    }
+
+    server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
       const instance = serve({ fetch: app.fetch, hostname: host, port }, () =>
         resolve(instance),
       );
       instance.once("error", reject);
-    },
-  );
+    });
+  } catch (error) {
+    clearInterval(gcTimer);
+    await db.close();
+
+    throw error;
+  }
 
   const address = server.address();
   const actualPort =

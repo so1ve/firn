@@ -7,7 +7,7 @@ import type {
   SqlParam,
   SqlRunResult,
   SqlStatement,
-} from "./sql.ts";
+} from "../db.ts";
 
 export function openNodeSqlite(dbPath: string): CloseableSqlDatabase {
   if (dbPath !== ":memory:") {

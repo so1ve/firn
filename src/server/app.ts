@@ -60,6 +60,7 @@ export interface AppContext {
   edgeCache?: EdgeCache;
   config: LoadedConfig;
   waitUntil?: (promise: Promise<unknown>) => void;
+  onFinish?: () => void;
 }
 
 export interface AppBindings<E extends object = object> {
@@ -123,7 +124,11 @@ export function createApp<E extends object = object>(
     c.set("edgeCache", resolved.edgeCache);
     c.set("config", resolved.config);
     c.set("waitUntil", resolved.waitUntil ?? defaultWaitUntil);
-    await next();
+    try {
+      await next();
+    } finally {
+      resolved.onFinish?.();
+    }
   });
 
   app.use("/api/v1/admin/*", requireAdmin);

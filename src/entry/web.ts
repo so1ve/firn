@@ -3,8 +3,8 @@ import type { LoadedConfig, ServerRuntimeEnv } from "../server/config.ts";
 import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
 import { openRemoteStore } from "../server/db/remote.ts";
-import { openSqlStore } from "../server/db/sql.ts";
 import type { CloseableFirnStore } from "../server/db.ts";
+import { openSqlStore } from "../server/db.ts";
 import { runGc } from "../server/gc.ts";
 import type { GcReport } from "../shared/protocol.ts";
 
@@ -64,8 +64,8 @@ export function createWebApp(
   function ensureInitialized() {
     if (!initialized) {
       const pending = (async () => {
-        dbInstance = await openWebStore(env, customFetch);
         const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
+        dbInstance = await openWebStore(env, customFetch);
 
         return { db: dbInstance, config };
       })().catch((error: unknown) => {

@@ -6,7 +6,7 @@ import type {
   SqlParam,
   SqlRunResult,
   SqlStatement,
-} from "./sql.ts";
+} from "../db.ts";
 
 export const normalizeLibsqlHttpUrl = (rawUrl: string): string =>
   rawUrl

@@ -1,18 +1,23 @@
-import type { ClientSession, Filter } from "mongodb";
+import type { ClientSession, Document, Filter } from "mongodb";
 import { MongoClient, ObjectId } from "mongodb";
 
 import { MAIN_SCOPE, prScope } from "../../shared/format.ts";
+import { unixNow } from "../../shared/nix-format.ts";
 import type {
   BlockedBlob,
   PrScopeSummary,
   StorePathSummary,
 } from "../../shared/protocol.ts";
-import type { BlobRecord, CloseableFirnStore } from "../db.ts";
+import type { BlobRecord, CloseableFirnStore, CommitRecord } from "../db.ts";
 import {
   TOUCH_THROTTLE_SECONDS,
   assembleOwnerSummaries,
+  chunks,
+  groupManifestsByPackage,
   staleMainPathIds,
 } from "../db.ts";
+
+const ID_BATCH_SIZE = 1000;
 
 interface Blob {
   _id: ObjectId;
@@ -22,7 +27,7 @@ interface Blob {
   blob_digest: string;
   file_size: number;
   created_at: number;
-  committed_at: Date;
+  _rev?: number;
   ghcr_version_id: number | null;
   gc_blocked: number;
   gc_block_reason: string | null;
@@ -70,15 +75,49 @@ const blobKey = (
   blobDigest: string,
 ): string => `${ownerId}\0${ghcrPackage}\0${blobDigest}`;
 
-export function openMongoStore(url: string): CloseableFirnStore {
-  const client = new MongoClient(url);
-  const db = client.db(new URL(url).pathname.slice(1) || "firn");
+const scopeFilter = (scope: string) =>
+  scope === MAIN_SCOPE ? MAIN_SCOPE : { $in: [scope, MAIN_SCOPE] };
+
+// Return "firn" only when the URI has no database path; otherwise let MongoClient use its parsed dbName.
+function defaultMongoDbName(url: string): string | undefined {
+  const authorityAndPath =
+    url.slice(url.indexOf("://") + 3).split("?", 1)[0] ?? "";
+  const slash = authorityAndPath.indexOf("/");
+  const dbPath =
+    slash === -1 ? "" : authorityAndPath.slice(slash + 1).replace(/\/+$/, "");
+
+  return dbPath ? undefined : "firn";
+}
+
+const LOOKUP_ANY_PATH: Document = {
+  $lookup: {
+    from: "store_paths",
+    let: { blobId: "$_id" },
+    pipeline: [
+      { $match: { $expr: { $eq: ["$blob_id", "$$blobId"] } } },
+      { $limit: 1 },
+      { $project: { _id: 1 } },
+    ],
+    as: "paths",
+  },
+};
+
+export function openMongoStore(
+  url: string,
+  maxPoolSize?: number,
+): CloseableFirnStore {
+  const client = new MongoClient(
+    url,
+    maxPoolSize === undefined ? undefined : { maxPoolSize },
+  );
+  const db = client.db(defaultMongoDbName(url));
   const blobs = db.collection<Blob>("blobs");
   const paths = db.collection<StorePath>("store_paths");
   const scopes = db.collection<PrScope>("pr_scopes");
   const migrations = db.collection<{ name: string; applied_at: number }>(
     "_firn_migrations",
   );
+
   async function transaction<T>(
     action: (session: ClientSession) => Promise<T>,
   ): Promise<T> {
@@ -92,6 +131,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
 
   return {
     async migrate() {
+      await migrations.createIndex({ name: 1 }, { unique: true });
       if (await migrations.findOne({ name: "0001_init" })) {
         return [];
       }
@@ -112,42 +152,56 @@ export function openMongoStore(url: string): CloseableFirnStore {
         { owner_id: 1, repo: 1, pr_number: 1 },
         { unique: true },
       );
-      await migrations.insertOne({
-        name: "0001_init",
-        applied_at: Math.floor(Date.now() / 1000),
-      });
+      const res = await migrations.updateOne(
+        { name: "0001_init" },
+        { $setOnInsert: { name: "0001_init", applied_at: unixNow() } },
+        { upsert: true },
+      );
 
-      return ["0001_init"];
+      return res.upsertedCount > 0 ? ["0001_init"] : [];
     },
+
     close: () => client.close(),
+
     async existingStoreHashes(scope, hashes) {
+      if (hashes.length === 0) {
+        return new Set();
+      }
       const rows = await paths
-        .find({
-          scope: { $in: [scope, MAIN_SCOPE] },
-          store_hash: { $in: [...hashes] },
-        })
+        .find(
+          { scope: scopeFilter(scope), store_hash: { $in: [...hashes] } },
+          { projection: { _id: 0, store_hash: 1 } },
+        )
         .toArray();
 
       return new Set(rows.map((row) => row.store_hash));
     },
+
     async commitEntries(records) {
       if (records.length === 0) {
         return 0;
       }
+      const uniqueBlobs = new Map<string, CommitRecord>();
+      const prs = new Map<
+        string,
+        { ownerId: string; repo: string; number: number; now: number }
+      >();
+      for (const r of records) {
+        uniqueBlobs.set(blobKey(r.ownerId, r.ghcrPackage, r.blobDigest), r);
+        if (r.prInfo) {
+          prs.set(r.scope, {
+            ownerId: r.ownerId,
+            repo: r.prInfo.repo,
+            number: r.prInfo.number,
+            now: r.now,
+          });
+        }
+      }
+      const blobRecords = [...uniqueBlobs.values()];
+
       await transaction(async (session) => {
-        const uniqueBlobs = new Map(
-          records.map((r) => [
-            blobKey(r.ownerId, r.ghcrPackage, r.blobDigest),
-            r,
-          ]),
-        );
-        const blobKeys = [...uniqueBlobs.values()].map((r) => ({
-          owner_id: r.ownerId,
-          ghcr_package: r.ghcrPackage,
-          blob_digest: r.blobDigest,
-        }));
         await blobs.bulkWrite(
-          [...uniqueBlobs.values()].map((r) => ({
+          blobRecords.map((r) => ({
             updateOne: {
               filter: {
                 owner_id: r.ownerId,
@@ -160,8 +214,9 @@ export function openMongoStore(url: string): CloseableFirnStore {
                   file_size: r.fileSize,
                   gc_blocked: 0,
                   gc_block_reason: null,
-                  committed_at: new Date(),
                 },
+                // Always mutate the blob doc so snapshot isolation conflicts with deleteBlobIfUnreferenced.
+                $inc: { _rev: 1 },
                 $setOnInsert: { created_at: r.now, ghcr_version_id: null },
               },
               upsert: true,
@@ -170,54 +225,57 @@ export function openMongoStore(url: string): CloseableFirnStore {
           { session },
         );
         const blobRows = await blobs
-          .find({ $or: blobKeys }, { session })
+          .find(
+            {
+              $or: blobRecords.map((r) => ({
+                owner_id: r.ownerId,
+                ghcr_package: r.ghcrPackage,
+                blob_digest: r.blobDigest,
+              })),
+            },
+            {
+              session,
+              projection: { owner_id: 1, ghcr_package: 1, blob_digest: 1 },
+            },
+          )
           .toArray();
-        const blobIds: Record<string, ObjectId> = Object.fromEntries(
+        const blobIds = new Map(
           blobRows.map((blob) => [
             blobKey(blob.owner_id, blob.ghcr_package, blob.blob_digest),
             blob._id,
           ]),
         );
         await paths.bulkWrite(
-          records.map((r) => ({
-            updateOne: {
-              filter: { scope: r.scope, store_hash: r.storeHash },
-              update: {
-                $set: {
-                  store_path: r.storePath,
-                  nar_hash: r.narHash,
-                  nar_size: r.narSize,
-                  file_hash: r.fileHash,
-                  blob_id:
-                    blobIds[blobKey(r.ownerId, r.ghcrPackage, r.blobDigest)],
-                  deriver: r.deriver,
-                  references: r.references,
-                  signature: r.signature,
-                  last_accessed_at: r.now,
+          records.map((r) => {
+            const blobId = blobIds.get(
+              blobKey(r.ownerId, r.ghcrPackage, r.blobDigest),
+            );
+            if (!blobId) {
+              throw new Error(`committed blob missing: ${r.blobDigest}`);
+            }
+
+            return {
+              updateOne: {
+                filter: { scope: r.scope, store_hash: r.storeHash },
+                update: {
+                  $set: {
+                    store_path: r.storePath,
+                    nar_hash: r.narHash,
+                    nar_size: r.narSize,
+                    file_hash: r.fileHash,
+                    blob_id: blobId,
+                    deriver: r.deriver,
+                    references: r.references,
+                    signature: r.signature,
+                    last_accessed_at: r.now,
+                  },
+                  $setOnInsert: { created_at: r.now },
                 },
-                $setOnInsert: { created_at: r.now },
+                upsert: true,
               },
-              upsert: true,
-            },
-          })),
+            };
+          }),
           { session },
-        );
-        const prs = new Map(
-          records.flatMap((r) =>
-            r.prInfo
-              ? [
-                  [
-                    r.scope,
-                    {
-                      ownerId: r.ownerId,
-                      repo: r.prInfo.repo,
-                      number: r.prInfo.number,
-                      now: r.now,
-                    },
-                  ] as const,
-                ]
-              : [],
-          ),
         );
         if (prs.size > 0) {
           await scopes.bulkWrite(
@@ -239,6 +297,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
 
       return records.length;
     },
+
     async getNarInfo(scope, storeHash) {
       const path =
         (await paths.findOne({ scope, store_hash: storeHash })) ??
@@ -248,7 +307,10 @@ export function openMongoStore(url: string): CloseableFirnStore {
       if (!path) {
         return null;
       }
-      const blob = (await blobs.findOne({ _id: path.blob_id }))!;
+      const blob = await blobs.findOne({ _id: path.blob_id });
+      if (!blob) {
+        return null;
+      }
 
       return {
         id: path._id.toHexString(),
@@ -264,16 +326,18 @@ export function openMongoStore(url: string): CloseableFirnStore {
         lastAccessedAt: path.last_accessed_at,
       };
     },
+
     async getBlobForDownload(scope, blobDigest) {
       const candidates = await blobs
         .find({ blob_digest: blobDigest })
         .toArray();
+      const filter = scopeFilter(scope);
       for (const blob of candidates) {
         if (
-          await paths.findOne({
-            blob_id: blob._id,
-            scope: { $in: [scope, MAIN_SCOPE] },
-          })
+          await paths.findOne(
+            { blob_id: blob._id, scope: filter },
+            { projection: { _id: 1 } },
+          )
         ) {
           return blobRecord(blob);
         }
@@ -281,6 +345,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
 
       return null;
     },
+
     async touchAccessedThrottled(id, now) {
       await paths.updateOne(
         {
@@ -290,6 +355,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
         { $set: { last_accessed_at: now } },
       );
     },
+
     async deletePrScope(ownerId, repo, prNumber) {
       return transaction(async (session) => {
         const result = await paths.deleteMany(
@@ -304,27 +370,67 @@ export function openMongoStore(url: string): CloseableFirnStore {
         return result.deletedCount;
       });
     },
+
     async evictExpiredPrScopes(cutoffTs, dryRun) {
-      const expired = await scopes
-        .find({ updated_at: { $lt: cutoffTs } })
-        .toArray();
-      const names = expired.map((row) =>
-        prScope(row.owner_id, row.repo, row.pr_number),
-      );
+      const findExpired = (session?: ClientSession) =>
+        scopes
+          .find(
+            { updated_at: { $lt: cutoffTs } },
+            {
+              ...(session ? { session } : {}),
+              projection: { owner_id: 1, repo: 1, pr_number: 1 },
+            },
+          )
+          .toArray();
+
       if (dryRun) {
-        return paths.countDocuments({ scope: { $in: names } });
+        const expired = await findExpired();
+        if (expired.length === 0) {
+          return 0;
+        }
+
+        return paths.countDocuments({
+          scope: {
+            $in: expired.map((row) =>
+              prScope(row.owner_id, row.repo, row.pr_number),
+            ),
+          },
+        });
+      }
+
+      if (
+        !(await scopes.findOne(
+          { updated_at: { $lt: cutoffTs } },
+          { projection: { _id: 1 } },
+        ))
+      ) {
+        return 0;
       }
 
       return transaction(async (session) => {
+        const expired = await findExpired(session);
+        if (expired.length === 0) {
+          return 0;
+        }
         const result = await paths.deleteMany(
-          { scope: { $in: names } },
+          {
+            scope: {
+              $in: expired.map((row) =>
+                prScope(row.owner_id, row.repo, row.pr_number),
+              ),
+            },
+          },
           { session },
         );
-        await scopes.deleteMany({ updated_at: { $lt: cutoffTs } }, { session });
+        await scopes.deleteMany(
+          { _id: { $in: expired.map((row) => row._id) } },
+          { session },
+        );
 
         return result.deletedCount;
       });
     },
+
     async evictStaleMainPaths(cutoffTs, dryRun) {
       if (
         !(await paths.findOne(
@@ -334,7 +440,12 @@ export function openMongoStore(url: string): CloseableFirnStore {
       ) {
         return 0;
       }
-      const rows = await paths.find({ scope: MAIN_SCOPE }).toArray();
+      const rows = await paths
+        .find(
+          { scope: MAIN_SCOPE },
+          { projection: { store_path: 1, last_accessed_at: 1, references: 1 } },
+        )
+        .toArray();
       const ids = staleMainPathIds(
         rows.map((row) => ({
           id: row._id.toHexString(),
@@ -345,46 +456,40 @@ export function openMongoStore(url: string): CloseableFirnStore {
         cutoffTs,
       );
       if (!dryRun && ids.length > 0) {
-        await paths.deleteMany({
-          _id: { $in: ids.map((id) => new ObjectId(id)) },
-        });
+        for (const batch of chunks(ids, ID_BATCH_SIZE)) {
+          await paths.deleteMany({
+            _id: { $in: batch.map((id) => new ObjectId(id)) },
+          });
+        }
       }
 
       return ids.length;
     },
+
     async listUnreferencedBlobs(ownerId) {
       const rows = await blobs
         .aggregate<Blob>([
           { $match: { owner_id: ownerId, gc_blocked: 0 } },
-          {
-            $lookup: {
-              from: "store_paths",
-              localField: "_id",
-              foreignField: "blob_id",
-              as: "paths",
-            },
-          },
+          LOOKUP_ANY_PATH,
           { $match: { paths: { $eq: [] } } },
         ])
         .toArray();
 
       return rows.map(blobRecord);
     },
+
     async listKnownManifestsByPackage(ownerId) {
       const rows = await blobs
-        .find({ owner_id: ownerId })
+        .find(
+          { owner_id: ownerId },
+          { projection: { _id: 0, ghcr_package: 1, manifest_digest: 1 } },
+        )
         .sort({ ghcr_package: 1 })
         .toArray();
 
-      return new Map(
-        [...Map.groupBy(rows, (row) => row.ghcr_package)].map(
-          ([pkg, items]) => [
-            pkg,
-            new Set(items.map((row) => row.manifest_digest)),
-          ],
-        ),
-      );
+      return groupManifestsByPackage(rows);
     },
+
     async cacheBlobVersionIds(entries) {
       if (entries.length === 0) {
         return 0;
@@ -404,10 +509,16 @@ export function openMongoStore(url: string): CloseableFirnStore {
 
       return result.modifiedCount;
     },
+
     async deleteBlobIfUnreferenced(blobId) {
       return transaction(async (session) => {
         const id = new ObjectId(blobId);
-        if (await paths.findOne({ blob_id: id }, { session })) {
+        if (
+          await paths.findOne(
+            { blob_id: id },
+            { session, projection: { _id: 1 } },
+          )
+        ) {
           return false;
         }
 
@@ -416,6 +527,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
         );
       });
     },
+
     async markBlobGcBlocked(blobId, reason) {
       await blobs.updateOne(
         {
@@ -428,6 +540,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
         { $set: { gc_blocked: 1, gc_block_reason: reason } },
       );
     },
+
     async cacheStats() {
       const [mainPaths, prPaths, activePrs] = await Promise.all([
         paths.countDocuments({ scope: MAIN_SCOPE }),
@@ -437,7 +550,13 @@ export function openMongoStore(url: string): CloseableFirnStore {
 
       return { mainPaths, prPaths, activePrs };
     },
+
     async listOwnerSummaries(owners) {
+      const ownerList = [...owners];
+      if (ownerList.length === 0) {
+        return [];
+      }
+
       const [prRows, blobRows, blockedRows] = await Promise.all([
         scopes
           .aggregate<{ owner_id: string; count: number }>([
@@ -452,14 +571,7 @@ export function openMongoStore(url: string): CloseableFirnStore {
             total_bytes: number;
             unreferenced_blobs: number;
           }>([
-            {
-              $lookup: {
-                from: "store_paths",
-                localField: "_id",
-                foreignField: "blob_id",
-                as: "paths",
-              },
-            },
+            LOOKUP_ANY_PATH,
             {
               $group: {
                 _id: "$owner_id",
@@ -509,8 +621,9 @@ export function openMongoStore(url: string): CloseableFirnStore {
           .toArray(),
       ]);
 
-      return assembleOwnerSummaries(owners, prRows, blobRows, blockedRows);
+      return assembleOwnerSummaries(ownerList, prRows, blobRows, blockedRows);
     },
+
     async listStorePaths(
       ownerId,
       scope,
@@ -525,8 +638,15 @@ export function openMongoStore(url: string): CloseableFirnStore {
       if (query) {
         match.store_path = pathQuery(query);
       }
-      const pipeline = [
-        { $match: match },
+
+      const pipeline: Document[] = [{ $match: match }];
+      if (sort === "accessed") {
+        pipeline.push({ $sort: { last_accessed_at: -1, _id: -1 } });
+        if (ownerId === null) {
+          pipeline.push({ $limit: limit });
+        }
+      }
+      pipeline.push(
         {
           $lookup: {
             from: "blobs",
@@ -536,40 +656,32 @@ export function openMongoStore(url: string): CloseableFirnStore {
           },
         },
         { $unwind: "$blob" },
-        ...(ownerId === null ? [] : [{ $match: { "blob.owner_id": ownerId } }]),
-        {
-          $sort:
-            sort === "size"
-              ? { "blob.file_size": -1, "_id": -1 }
-              : { last_accessed_at: -1, _id: -1 },
+      );
+      if (ownerId !== null) {
+        pipeline.push({ $match: { "blob.owner_id": ownerId } });
+      }
+      if (sort === "size") {
+        pipeline.push({ $sort: { "blob.file_size": -1, "_id": -1 } });
+      }
+      if (sort === "size" || ownerId !== null) {
+        pipeline.push({ $limit: limit });
+      }
+      pipeline.push({
+        $project: {
+          _id: 0,
+          owner_id: "$blob.owner_id",
+          scope: 1,
+          store_path: 1,
+          file_size: "$blob.file_size",
+          last_accessed_at: 1,
         },
-        { $limit: limit },
-        {
-          $project: {
-            _id: 0,
-            owner_id: "$blob.owner_id",
-            scope: 1,
-            store_path: 1,
-            file_size: "$blob.file_size",
-            last_accessed_at: 1,
-          },
-        },
-      ];
+      });
 
       return paths.aggregate<StorePathSummary>(pipeline).toArray();
     },
+
     async deleteStorePaths(filters) {
       const match: Filter<StorePath> = {};
-      if (filters.ownerId !== null) {
-        match.blob_id = {
-          $in: (
-            await blobs
-              .find({ owner_id: filters.ownerId })
-              .project<{ _id: ObjectId }>({ _id: 1 })
-              .toArray()
-          ).map((row) => row._id),
-        };
-      }
       if (filters.scope !== null) {
         match.scope = filters.scope;
       }
@@ -580,13 +692,39 @@ export function openMongoStore(url: string): CloseableFirnStore {
         match.store_path = pathQuery(filters.query);
       }
 
-      return (await paths.deleteMany(match)).deletedCount;
+      if (filters.ownerId === null) {
+        return (await paths.deleteMany(match)).deletedCount;
+      }
+
+      const ownerBlobIds = (
+        await blobs
+          .find({ owner_id: filters.ownerId }, { projection: { _id: 1 } })
+          .toArray()
+      ).map((row) => row._id);
+      if (ownerBlobIds.length === 0) {
+        return 0;
+      }
+
+      let deleted = 0;
+      for (const batch of chunks(ownerBlobIds, ID_BATCH_SIZE)) {
+        const res = await paths.deleteMany({
+          ...match,
+          blob_id: { $in: batch },
+        });
+        deleted += res.deletedCount;
+      }
+
+      return deleted;
     },
+
     async listPrScopes(ownerId) {
       const rows = await scopes
         .find(ownerId === null ? {} : { owner_id: ownerId })
         .sort({ updated_at: -1 })
         .toArray();
+      if (rows.length === 0) {
+        return [];
+      }
 
       const counts = await paths
         .aggregate<{ _id: string; count: number }>([

@@ -22,9 +22,8 @@ import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { normalizeLibsqlHttpUrl, openLibsql } from "./db/libsql.ts";
 import { applyMigrations, loadMigrations } from "./db/migrations.ts";
-import { createSqlStore } from "./db/sql.ts";
 import { openNodeSqlite } from "./db/sqlite.ts";
-import { TOUCH_THROTTLE_SECONDS } from "./db.ts";
+import { TOUCH_THROTTLE_SECONDS, createSqlStore } from "./db.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(import.meta.dirname, "../cli/index.ts");

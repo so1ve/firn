@@ -29,8 +29,7 @@ import type {
   StorePathSummary,
 } from "../shared/protocol.ts";
 import { loadConfig } from "./config.ts";
-import { d1Adapter } from "./db/d1.ts";
-import { createSqlStore } from "./db/sql.ts";
+import { d1Adapter, d1Store } from "./db.ts";
 
 interface MockVersion {
   id: number;
@@ -747,13 +746,13 @@ describe("firn worker", () => {
     expect(delMatching.status).toBe(200);
     await expect(delMatching.json()).resolves.toEqual({ removed: 1 });
     await expect(
-      createSqlStore(d1Adapter(env.DB)).getNarInfo(
+      d1Store(env.DB).getNarInfo(
         MAIN_SCOPE,
         "11111111111111111111111111111111",
       ),
     ).resolves.toBeNull();
     await expect(
-      createSqlStore(d1Adapter(env.DB)).getNarInfo(
+      d1Store(env.DB).getNarInfo(
         MAIN_SCOPE,
         "22222222222222222222222222222222",
       ),
@@ -767,7 +766,7 @@ describe("firn worker", () => {
     const zeroNarHash =
       "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
 
-    const db = createSqlStore(d1Adapter(env.DB));
+    const db = d1Store(env.DB);
     await db.commitEntries([
       {
         ownerId: "so1ve",
@@ -1123,7 +1122,7 @@ describe("firn worker", () => {
     // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
     expect(round2.blobs_skipped).toBe(1);
     await expect(
-      createSqlStore(d1Adapter(env.DB)).listUnreferencedBlobs("so1ve"),
+      d1Store(env.DB).listUnreferencedBlobs("so1ve"),
     ).resolves.toEqual([]);
 
     const liveBlobRow = await d1Adapter(env.DB).first<{
@@ -1479,7 +1478,7 @@ describe("firn worker", () => {
   });
 
   it("uses D1 read sessions for cache reads and returns 429 with Retry-After on D1 overload", async () => {
-    const baseDb = testEnv.DB;
+    const baseDb = testEnv.DB!;
     const sessionConstraints: unknown[] = [];
     let sessionQueries = 0;
 
@@ -1555,5 +1554,24 @@ describe("firn worker", () => {
     expect(throttledRes.status).toBe(429);
     expect(throttledRes.headers.get("retry-after")).toBe("5");
     expect(throttledRes.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("opens DATABASE_URL lazily on Worker requests and ignores blank values", async () => {
+    testEnv.DATABASE_URL = "   ";
+    const blankRes = await callWorker("/api/v1/public-keys");
+
+    expect(blankRes.status).toBe(200);
+
+    testEnv.DATABASE_URL = "postgres://127.0.0.1:1/firn";
+    delete testEnv.DB;
+    const publicKeysRes = await callWorker("/api/v1/public-keys");
+
+    expect(publicKeysRes.status).toBe(200);
+
+    testEnv.DATABASE_URL = "mysql://127.0.0.1/firn";
+    const badSchemeRes = await callWorker("/api/v1/public-keys");
+
+    expect(badSchemeRes.status).toBe(500);
+    await expect(badSchemeRes.text()).resolves.toMatch(/DATABASE_URL must use/);
   });
 });

@@ -1,11 +1,15 @@
 import postgres from "postgres";
 
-import type { CloseableSqlDatabase, SqlParam, SqlStatement } from "./sql.ts";
+import type { CloseableSqlDatabase, SqlParam, SqlStatement } from "../db.ts";
 
 const postgresSql = (sql: string): string => sql.replace(/\?(\d+)/g, "$$$1");
 
-export function openPostgres(url: string): CloseableSqlDatabase {
+export function openPostgres(
+  url: string,
+  maxConnections?: number,
+): CloseableSqlDatabase {
   const sql = postgres(url, {
+    ...(maxConnections === undefined ? {} : { max: maxConnections }),
     types: {
       number: { from: [20, 1700], parse: Number },
     },
@@ -20,8 +24,12 @@ export function openPostgres(url: string): CloseableSqlDatabase {
     run: async (text: string, params: readonly SqlParam[] = []) => ({
       changes: (await sql.unsafe(postgresSql(text), [...params])).count,
     }),
-    batch: async (statements: readonly SqlStatement[]) =>
-      sql.begin(async (transaction) => {
+    async batch(statements: readonly SqlStatement[]) {
+      if (statements.length === 0) {
+        return [];
+      }
+
+      return sql.begin(async (transaction) => {
         const results = [];
         for (const statement of statements) {
           const result = await transaction.unsafe(postgresSql(statement.sql), [
@@ -31,7 +39,8 @@ export function openPostgres(url: string): CloseableSqlDatabase {
         }
 
         return results;
-      }),
+      });
+    },
     close: () => sql.end(),
   };
 }
