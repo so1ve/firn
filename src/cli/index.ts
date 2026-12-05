@@ -729,10 +729,17 @@ const server = cli.scope({ group: "server" }).flags({
     group: "database",
     description: "Remote Turso/libSQL URL (overrides --db)",
   },
+  databaseUrl: {
+    type: nonEmptyString,
+    placeholder: "<url>",
+    env: "DATABASE_URL",
+    group: "database",
+    description: "PostgreSQL or MongoDB URL (overrides --libsql-url and --db)",
+  },
 });
 
 server.command("serve", {
-  description: "Run a self-hosted Firn server (Node SQLite or libSQL)",
+  description: "Run a self-hosted Firn server",
   flags: {
     host: {
       type: nonEmptyString,
@@ -759,6 +766,7 @@ server.command("serve", {
       host: ctx.flags.host,
       port: ctx.flags.port,
       dbPath: ctx.flags.db,
+      databaseUrl: ctx.flags.databaseUrl,
       libsqlUrl: ctx.flags.libsqlUrl,
       gcIntervalMinutes: ctx.flags.gcInterval,
       env: { ...ctx.terminal.env },
@@ -789,10 +797,11 @@ server.command("serve", {
 });
 
 server.command("migrate", {
-  description: "Apply SQL migrations to a SQLite or Turso/libSQL database",
+  description: "Apply database migrations",
   async run(ctx) {
     const { applied, storage } = await runDatabaseMigrations({
       dbPath: ctx.flags.db,
+      databaseUrl: ctx.flags.databaseUrl,
       libsqlUrl: ctx.flags.libsqlUrl,
       env: { ...ctx.terminal.env },
     });

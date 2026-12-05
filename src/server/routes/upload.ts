@@ -28,7 +28,6 @@ import {
   isRepoAllowed,
 } from "../config.ts";
 import type { CommitRecord } from "../db.ts";
-import { commitEntries, existingStoreHashes } from "../db.ts";
 import {
   acquirePullToken,
   constantTimeTokenMatches,
@@ -246,7 +245,7 @@ export async function handleUploadPlan(
     (body.store_paths ?? []).map((p) => storeHashFromPath(p)),
   );
 
-  const existing = await existingStoreHashes(c.get("db"), auth.scope, hashes);
+  const existing = await c.get("db").existingStoreHashes(auth.scope, hashes);
   const missing = hashes.filter((hash) => !existing.has(hash));
   const repo = ghcrRepository(auth.owner.name, auth.ghcrPackage);
 
@@ -300,7 +299,7 @@ export async function handleUploadCommit(
       validateAndSign(oci, repo, pullToken, config, auth, entry, now),
     ),
   );
-  const committed = await commitEntries(c.get("db"), records);
+  const committed = await c.get("db").commitEntries(records);
 
   log.info("committed cache entries", {
     owner: auth.owner.name,

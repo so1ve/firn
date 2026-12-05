@@ -2,16 +2,7 @@ import { errorMessage } from "../shared/format.ts";
 import { unixNow } from "../shared/nix-format.ts";
 import type { GcReport } from "../shared/protocol.ts";
 import type { LoadedConfig, LoadedOwner } from "./config.ts";
-import type { SqlDatabase } from "./db.ts";
-import {
-  cacheBlobVersionIds,
-  deleteBlobIfUnreferenced,
-  evictExpiredPrScopes,
-  evictStaleMainPaths,
-  listKnownManifestsByPackage,
-  listUnreferencedBlobs,
-  markBlobGcBlocked,
-} from "./db.ts";
+import type { FirnStore } from "./db.ts";
 import type { GhcrPackageClient, GhcrPackageVersion } from "./github.ts";
 import { mintInstallationToken, openGhcrPackage } from "./github.ts";
 import { log } from "./log.ts";
@@ -25,7 +16,7 @@ const isFirnNarVersion = (version: GhcrPackageVersion): boolean =>
   version.tags.every((tag) => tag.startsWith("nar-"));
 
 interface GcState {
-  db: SqlDatabase;
+  db: FirnStore;
   config: LoadedConfig;
   report: GcReport;
   tokens: Map<string, string>;
@@ -37,7 +28,7 @@ interface GcState {
 interface DeleteTarget {
   versionId: number;
   manifestDigest: string;
-  blobId?: number;
+  blobId?: string;
 }
 
 const hasBudget = (state: GcState, needed: number): boolean =>
@@ -122,7 +113,7 @@ async function deleteVersion(
       if (blobId === undefined) {
         state.report.blobs_deleted += 1;
         state.orphansDeleted += 1;
-      } else if (await deleteBlobIfUnreferenced(state.db, blobId)) {
+      } else if (await state.db.deleteBlobIfUnreferenced(blobId)) {
         state.report.blobs_deleted += 1;
       }
 
@@ -136,7 +127,7 @@ async function deleteVersion(
         state.subrequests += 1;
       }
       if (!stillExists && blobId !== undefined) {
-        if (await deleteBlobIfUnreferenced(state.db, blobId)) {
+        if (await state.db.deleteBlobIfUnreferenced(blobId)) {
           state.report.blobs_deleted += 1;
         }
 
@@ -156,7 +147,7 @@ async function deleteVersion(
     }
 
     if (blobId !== undefined) {
-      await markBlobGcBlocked(state.db, blobId, outcome.reason);
+      await state.db.markBlobGcBlocked(blobId, outcome.reason);
     }
     state.report.blobs_blocked += 1;
     log.warn("GHCR refused deletion permanently", {
@@ -232,7 +223,7 @@ async function gcUnreferencedBlobs(
   owners: readonly LoadedOwner[],
 ): Promise<void> {
   for (const owner of owners) {
-    const unreferenced = await listUnreferencedBlobs(state.db, owner.name);
+    const unreferenced = await state.db.listUnreferencedBlobs(owner.name);
     if (unreferenced.length === 0) {
       continue;
     }
@@ -330,7 +321,7 @@ async function gcUnreferencedBlobs(
           });
         } else if (!listed.complete) {
           state.report.blobs_skipped += 1;
-        } else if (await deleteBlobIfUnreferenced(state.db, blob.id)) {
+        } else if (await state.db.deleteBlobIfUnreferenced(blob.id)) {
           state.report.blobs_deleted += 1;
         }
       }
@@ -345,10 +336,10 @@ async function gcUnreferencedBlobs(
       );
       const toCache = resolvedResult.remaining
         .filter(
-          (t): t is DeleteTarget & { blobId: number } => t.blobId !== undefined,
+          (t): t is DeleteTarget & { blobId: string } => t.blobId !== undefined,
         )
         .map(({ blobId, versionId }) => ({ blobId, versionId }));
-      await cacheBlobVersionIds(state.db, toCache);
+      await state.db.cacheBlobVersionIds(toCache);
     }
   }
 }
@@ -361,10 +352,7 @@ async function sweepOwnerOrphans(
   if (!canAccessOwner(state, owner)) {
     return false;
   }
-  const knownByPackage = await listKnownManifestsByPackage(
-    state.db,
-    owner.name,
-  );
+  const knownByPackage = await state.db.listKnownManifestsByPackage(owner.name);
   if (knownByPackage.size === 0) {
     return false;
   }
@@ -469,19 +457,17 @@ async function sweepOrphanManifests(
 }
 
 export async function runGc(
-  db: SqlDatabase,
+  db: FirnStore,
   config: LoadedConfig,
   dryRun: boolean,
 ): Promise<GcReport> {
   const now = unixNow();
   const report: GcReport = {
-    pr_paths_removed: await evictExpiredPrScopes(
-      db,
+    pr_paths_removed: await db.evictExpiredPrScopes(
       now - config.gc.prTtlDays * SECONDS_PER_DAY,
       dryRun,
     ),
-    main_paths_removed: await evictStaleMainPaths(
-      db,
+    main_paths_removed: await db.evictStaleMainPaths(
       now - config.gc.mainLruDays * SECONDS_PER_DAY,
       dryRun,
     ),
@@ -505,7 +491,7 @@ export async function runGc(
   if (dryRun) {
     for (const owner of owners) {
       report.blobs_skipped += (
-        await listUnreferencedBlobs(db, owner.name)
+        await db.listUnreferencedBlobs(owner.name)
       ).length;
     }
   } else {

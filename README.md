@@ -162,6 +162,10 @@ pnpm run deploy
 > `Retry-After` if D1 temporarily hits its resource limit so Nix backs off
 > cleanly.
 
+To use PostgreSQL or MongoDB instead of D1, set a `DATABASE_URL` Worker secret.
+The Worker opens a connection per request; run
+`firn migrate --database-url ...` from a machine first.
+
 ## Self-Hosting (Node.js / Docker / NixOS)
 
 Self-hosted Firn uses Node 24's built-in `node:sqlite` (zero native builds),
@@ -170,7 +174,7 @@ applies migrations automatically on startup, schedules periodic GC in-process
 secret environment variables (`MAIN_SIGNING_KEY_FILE`, `PR_SIGNING_KEY_FILE`,
 `GITHUB_PACKAGES_TOKEN_FILE`, `GITHUB_APP_PRIVATE_KEY_FILE`,
 `GITHUB_WEBHOOK_SECRET_FILE`, `MANUAL_TOKENS_JSON_FILE`, `ADMIN_TOKEN_FILE`,
-`LIBSQL_AUTH_TOKEN_FILE`).
+`DATABASE_URL_FILE`, `LIBSQL_AUTH_TOKEN_FILE`).
 
 ### CLI (`firn serve`)
 
@@ -183,9 +187,22 @@ export PR_SIGNING_KEY_FILE=/path/to/pr.key
 firn serve --host 0.0.0.0 --port 8787 --db /var/lib/firn/firn.db
 ```
 
-Pass `--libsql-url` (or set `LIBSQL_URL` + `LIBSQL_AUTH_TOKEN`) to store index
-state in Turso/libSQL instead of a local SQLite file. Set `--gc-interval 0` (or
-`GC_INTERVAL_MINUTES=0`) to disable built-in periodic GC.
+Pass `--database-url` (or set `DATABASE_URL` / `DATABASE_URL_FILE`) with a
+`postgres://`, `postgresql://`, `mongodb://`, or `mongodb+srv://` URL, or
+`--libsql-url` (with `LIBSQL_AUTH_TOKEN`) for Turso/libSQL, instead of a local
+SQLite file (precedence: `DATABASE_URL` > `LIBSQL_URL` > `--db` /
+`FIRN_DB_PATH`). Both `firn serve` and `firn migrate --database-url ...` accept
+these flags, and `firn serve` runs migrations on startup.
+
+- **PostgreSQL**: works with any Postgres, including Neon and Vercel Postgres
+  connection strings.
+- **MongoDB**: requires a replica set (default on MongoDB Atlas; for a
+  self-hosted single node, start `mongod --replSet rs0` and run `rs.initiate()`)
+  because commits and GC use transactions. The database name comes from the URL
+  path (default `firn`).
+
+Set `--gc-interval 0` (or `GC_INTERVAL_MINUTES=0`) to disable built-in periodic
+GC.
 
 ### Docker
 
@@ -227,15 +244,21 @@ and `LoadCredential` secret wiring:
 }
 ```
 
-## Other Serverless Platforms (Turso / libSQL)
+To use PostgreSQL or MongoDB instead of local SQLite, set
+`services.firn.databaseUrlFile` to a file containing the URL (loaded as a
+systemd credential).
+
+## Other Serverless Platforms (PostgreSQL / MongoDB / libSQL)
 
 [src/entry/web.ts](src/entry/web.ts) exports a standard Web Fetch handler
-(`default.fetch` and `createWebApp`) backed by Turso/libSQL over Hrana HTTP
-(`LIBSQL_URL` and `LIBSQL_AUTH_TOKEN`), with zero native dependencies and zero
-filesystem access at runtime. Before deploying (or after adding migrations),
-apply `migrations/*.sql` once with:
+(`default.fetch` and `createWebApp`) accepting `DATABASE_URL` (PostgreSQL or
+MongoDB) or `LIBSQL_URL` and `LIBSQL_AUTH_TOKEN` (Turso/libSQL over Hrana HTTP),
+with no local filesystem access at runtime. Before deploying (or after adding
+migrations), apply migrations once with:
 
 ```sh
+firn migrate --database-url postgres://...
+# Or for Turso/libSQL:
 LIBSQL_URL=libsql://... LIBSQL_AUTH_TOKEN=... firn migrate
 ```
 

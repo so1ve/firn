@@ -3,13 +3,7 @@ import type { Context } from "hono";
 import { unixNow } from "../../shared/nix-format.ts";
 import type { AppBindings } from "../app.ts";
 import { HttpError, parseOwnerQuery } from "../app.ts";
-import type { SqlDatabase } from "../db.ts";
-import {
-  cacheStats,
-  listOwnerSummaries,
-  listPrScopes,
-  listStorePaths,
-} from "../db.ts";
+import type { FirnStore } from "../db.ts";
 import { renderDashboardPage, renderPathRows } from "../ui/page.ts";
 
 export async function handleDashboard(
@@ -18,10 +12,10 @@ export async function handleDashboard(
   const config = c.get("config");
   const db = c.get("readDb");
   const [cache, owners, prs, paths] = await Promise.all([
-    cacheStats(db),
-    listOwnerSummaries(db, config.ownersByName.values()),
-    listPrScopes(db, null),
-    listStorePaths(db, null, null, 50),
+    db.cacheStats(),
+    db.listOwnerSummaries(config.ownersByName.values()),
+    db.listPrScopes(null),
+    db.listStorePaths(null, null, 50),
   ]);
 
   return c.html(
@@ -43,7 +37,7 @@ export async function handleDashboard(
 export async function respondWithStorePaths(
   c: Context<AppBindings>,
   maxLimit: number,
-  db: SqlDatabase = c.get("db"),
+  db: FirnStore = c.get("db"),
 ): Promise<Response> {
   const owner = parseOwnerQuery(c);
   const scope = c.req.query("scope") || null;
@@ -58,7 +52,7 @@ export async function respondWithStorePaths(
       ? Math.min(limitRaw, maxLimit)
       : 50;
 
-  const items = await listStorePaths(db, owner, scope, limit, query, sort);
+  const items = await db.listStorePaths(owner, scope, limit, query, sort);
   if (c.req.header("accept")?.includes("text/html")) {
     const adminEnabled = c.get("config").adminToken !== null;
 

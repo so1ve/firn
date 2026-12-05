@@ -2,11 +2,14 @@ import { createApp } from "../server/app.ts";
 import type { LoadedConfig, ServerRuntimeEnv } from "../server/config.ts";
 import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
-import type { CloseableSqlDatabase } from "../server/db.ts";
+import { openRemoteStore } from "../server/db/remote.ts";
+import { openSqlStore } from "../server/db/sql.ts";
+import type { CloseableFirnStore } from "../server/db.ts";
 import { runGc } from "../server/gc.ts";
 import type { GcReport } from "../shared/protocol.ts";
 
 export interface WebRuntimeEnv extends ServerRuntimeEnv {
+  DATABASE_URL?: string;
   LIBSQL_URL?: string;
   LIBSQL_AUTH_TOKEN?: string;
 }
@@ -14,7 +17,7 @@ export interface WebRuntimeEnv extends ServerRuntimeEnv {
 export interface WebAppHandler {
   fetch: (request: Request) => Promise<Response>;
   runScheduledGc: () => Promise<GcReport>;
-  close: () => void;
+  close: () => Promise<void>;
 }
 
 function readProcessEnv(): WebRuntimeEnv {
@@ -28,31 +31,41 @@ function readProcessEnv(): WebRuntimeEnv {
     : (globalObj.process?.env ?? {});
 }
 
+async function openWebStore(
+  env: WebRuntimeEnv,
+  customFetch?: typeof globalThis.fetch,
+): Promise<CloseableFirnStore> {
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (databaseUrl) {
+    return openRemoteStore(databaseUrl);
+  }
+  const libsqlUrl = env.LIBSQL_URL?.trim();
+  if (!libsqlUrl) {
+    throw new Error(
+      "DATABASE_URL or LIBSQL_URL is required for the Web/serverless entry",
+    );
+  }
+
+  return openSqlStore(
+    openLibsql(libsqlUrl, env.LIBSQL_AUTH_TOKEN?.trim(), customFetch),
+  );
+}
+
 export function createWebApp(
   env: WebRuntimeEnv = readProcessEnv(),
   customFetch?: typeof globalThis.fetch,
 ): WebAppHandler {
-  let dbInstance: CloseableSqlDatabase | null = null;
+  let dbInstance: CloseableFirnStore | null = null;
   let initialized: Promise<{
-    db: CloseableSqlDatabase;
+    db: CloseableFirnStore;
     config: LoadedConfig;
   }> | null = null;
 
   function ensureInitialized() {
     if (!initialized) {
       const pending = (async () => {
-        const libsqlUrl = env.LIBSQL_URL?.trim();
-        if (!libsqlUrl) {
-          throw new Error(
-            "LIBSQL_URL is required for the Web/serverless entry (e.g. libsql://<db>.turso.io)",
-          );
-        }
+        dbInstance = await openWebStore(env, customFetch);
         const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
-        dbInstance = openLibsql(
-          libsqlUrl,
-          env.LIBSQL_AUTH_TOKEN?.trim(),
-          customFetch,
-        );
 
         return { db: dbInstance, config };
       })().catch((error: unknown) => {
@@ -77,8 +90,8 @@ export function createWebApp(
 
       return runGc(db, config, false);
     },
-    close(): void {
-      dbInstance?.close();
+    async close(): Promise<void> {
+      await dbInstance?.close();
       dbInstance = null;
       initialized = null;
     },

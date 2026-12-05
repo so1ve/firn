@@ -21,6 +21,7 @@ let
     ) "github-webhook-secret:${cfg.githubWebhookSecretFile}")
     (lib.optionalString (cfg.manualTokensFile != null) "manual-tokens:${cfg.manualTokensFile}")
     (lib.optionalString (cfg.adminTokenFile != null) "admin-token:${cfg.adminTokenFile}")
+    (lib.optionalString (cfg.databaseUrlFile != null) "database-url:${cfg.databaseUrlFile}")
     (lib.optionalString (
       cfg.libsqlAuthTokenFile != null
     ) "libsql-auth-token:${cfg.libsqlAuthTokenFile}")
@@ -138,6 +139,12 @@ in
       description = "Optional path to ADMIN_TOKEN file.";
     };
 
+    databaseUrlFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "Optional path to a PostgreSQL or MongoDB URL file.";
+    };
+
     libsqlUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -197,6 +204,9 @@ in
       }
       // lib.optionalAttrs (cfg.adminTokenFile != null) {
         ADMIN_TOKEN_FILE = "/run/credentials/firn.service/admin-token";
+      }
+      // lib.optionalAttrs (cfg.databaseUrlFile != null) {
+        DATABASE_URL_FILE = "/run/credentials/firn.service/database-url";
       }
       // lib.optionalAttrs (cfg.libsqlUrl != null) {
         LIBSQL_URL = cfg.libsqlUrl;

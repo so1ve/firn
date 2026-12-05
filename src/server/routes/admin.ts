@@ -4,13 +4,6 @@ import { validateStoreHash } from "../../shared/nix-format.ts";
 import type { AdminStatusResponse } from "../../shared/protocol.ts";
 import type { AppBindings } from "../app.ts";
 import { HttpError, parseOwnerQuery, parsePrParams } from "../app.ts";
-import {
-  cacheStats,
-  deletePrScope,
-  deleteStorePaths,
-  listOwnerSummaries,
-  listPrScopes,
-} from "../db.ts";
 import { runGc } from "../gc.ts";
 import { extractBearerToken, timingSafeEqualString } from "../github.ts";
 import { respondWithStorePaths } from "./ui.ts";
@@ -42,8 +35,8 @@ export async function handleAdminStatus(
   const config = c.get("config");
   const db = c.get("db");
   const [cache, owners] = await Promise.all([
-    cacheStats(db),
-    listOwnerSummaries(db, config.ownersByName.values()),
+    db.cacheStats(),
+    db.listOwnerSummaries(config.ownersByName.values()),
   ]);
 
   return c.json({
@@ -83,7 +76,7 @@ export async function handleAdminDeletePaths(
   }
 
   return c.json({
-    removed: await deleteStorePaths(c.get("db"), {
+    removed: await c.get("db").deleteStorePaths({
       ownerId: owner,
       scope,
       storeHash: hash,
@@ -95,13 +88,13 @@ export async function handleAdminDeletePaths(
 export const handleAdminListPrs = async (
   c: Context<AppBindings>,
 ): Promise<Response> =>
-  c.json(await listPrScopes(c.get("db"), parseOwnerQuery(c)));
+  c.json(await c.get("db").listPrScopes(parseOwnerQuery(c)));
 
 export async function handleAdminDeletePr(
   c: Context<AppBindings>,
 ): Promise<Response> {
   const { owner, repo, prNumber } = parsePrParams(c, 400);
-  const removed = await deletePrScope(c.get("db"), owner, repo, prNumber);
+  const removed = await c.get("db").deletePrScope(owner, repo, prNumber);
 
   return c.json({ owner, repo, pr_number: prNumber, removed });
 }

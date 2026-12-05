@@ -21,25 +21,10 @@ import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { normalizeLibsqlHttpUrl, openLibsql } from "./db/libsql.ts";
-import {
-  applyMigrations,
-  loadMigrations,
-  openNodeSqlite,
-} from "./db/sqlite.ts";
-import {
-  TOUCH_THROTTLE_SECONDS,
-  cacheBlobVersionIds,
-  cacheStats,
-  commitEntries,
-  deleteBlobIfUnreferenced,
-  deleteStorePaths,
-  evictExpiredPrScopes,
-  evictStaleMainPaths,
-  getNarInfo,
-  listStorePaths,
-  listUnreferencedBlobs,
-  markBlobGcBlocked,
-} from "./db.ts";
+import { applyMigrations, loadMigrations } from "./db/migrations.ts";
+import { createSqlStore } from "./db/sql.ts";
+import { openNodeSqlite } from "./db/sqlite.ts";
+import { TOUCH_THROTTLE_SECONDS } from "./db.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(import.meta.dirname, "../cli/index.ts");
@@ -92,9 +77,10 @@ describe("portable Firn server & database adapters", () => {
       expect(config.gc.maxSubrequests).toBe(10_000);
 
       const now = unixNow();
+      const store = createSqlStore(db);
       const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
       const manifestDigest = `sha256:${"a".repeat(64)}`;
-      await commitEntries(db, [
+      await store.commitEntries([
         {
           ownerId: "so1ve",
           scope: MAIN_SCOPE,
@@ -117,16 +103,16 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(cacheStats(db)).resolves.toEqual({
+      await expect(store.cacheStats()).resolves.toEqual({
         mainPaths: 1,
         prPaths: 0,
         activePrs: 0,
       });
-      await expect(listStorePaths(db, "so1ve", null, 10)).resolves.toHaveLength(
-        1,
-      );
+      await expect(
+        store.listStorePaths("so1ve", null, 10),
+      ).resolves.toHaveLength(1);
 
-      const app = createApp(() => ({ db, config }));
+      const app = createApp(() => ({ db: store, config }));
 
       const dashRes = await app.fetch(new Request("https://cache.local/"));
 
@@ -157,26 +143,30 @@ describe("portable Firn server & database adapters", () => {
       const cachedBlob = await db.first<{ id: number }>("SELECT id FROM blobs");
 
       await expect(
-        cacheBlobVersionIds(db, [{ blobId: cachedBlob!.id, versionId: 4242 }]),
+        store.cacheBlobVersionIds([
+          { blobId: String(cachedBlob!.id), versionId: 4242 },
+        ]),
       ).resolves.toBe(1);
       await expect(
-        deleteStorePaths(db, {
+        store.deleteStorePaths({
           ownerId: "so1ve",
           scope: MAIN_SCOPE,
           storeHash: hash,
           query: null,
         }),
       ).resolves.toBe(1);
-      await expect(getNarInfo(db, MAIN_SCOPE, hash)).resolves.toBeNull();
+      await expect(store.getNarInfo(MAIN_SCOPE, hash)).resolves.toBeNull();
 
-      const unref = await listUnreferencedBlobs(db, "so1ve");
+      const unref = await store.listUnreferencedBlobs("so1ve");
 
       expect(unref).toHaveLength(1);
       expect(unref[0]?.ghcrVersionId).toBe(4242);
       await expect(
-        deleteBlobIfUnreferenced(db, unref[0].id),
+        store.deleteBlobIfUnreferenced(unref[0].id),
       ).resolves.toBeTruthy();
-      await expect(evictStaleMainPaths(db, now + 100, false)).resolves.toBe(0);
+      await expect(store.evictStaleMainPaths(now + 100, false)).resolves.toBe(
+        0,
+      );
     } finally {
       db.close();
     }
@@ -369,7 +359,7 @@ describe("portable Firn server & database adapters", () => {
           pr_public_key: prKey.publicString(),
         });
       } finally {
-        webApp.close();
+        await webApp.close();
       }
     } finally {
       libsql.close();
@@ -384,16 +374,20 @@ describe("portable Firn server & database adapters", () => {
       const prKey = await SigningKeyPair.generate("cache.self-pr-1");
       const mainKeyFile = path.join(tmpDir, "main.key");
       const prKeyFile = path.join(tmpDir, "pr.key");
+      const databaseUrlFile = path.join(tmpDir, "database-url");
       fs.writeFileSync(mainKeyFile, `${mainKey.secretString()}\n`);
       fs.writeFileSync(prKeyFile, `${prKey.secretString()}\n`);
+      fs.writeFileSync(databaseUrlFile, "postgres://localhost/firn\n");
 
       const resolved = resolveEnvWithFiles({
         MAIN_SIGNING_KEY_FILE: mainKeyFile,
         PR_SIGNING_KEY_FILE: prKeyFile,
+        DATABASE_URL_FILE: databaseUrlFile,
       });
 
       expect(resolved.MAIN_SIGNING_KEY).toBe(mainKey.secretString());
       expect(resolved.PR_SIGNING_KEY).toBe(prKey.secretString());
+      expect(resolved.DATABASE_URL).toBe("postgres://localhost/firn");
 
       const running = await startNodeServer({
         host: "127.0.0.1",
@@ -1118,6 +1112,7 @@ describe("portable Firn server & database adapters", () => {
       const runChanges: number[] = [];
       let writeCalls = 0;
       const trackedDb: typeof db = {
+        dialect: "sqlite",
         first: (...args) => db.first(...args),
         all: (...args) => db.all(...args),
         async run(...args) {
@@ -1136,6 +1131,7 @@ describe("portable Firn server & database adapters", () => {
         },
         close: () => db.close(),
       };
+      const store = createSqlStore(trackedDb);
 
       const zeroHash =
         "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
@@ -1158,7 +1154,7 @@ describe("portable Firn server & database adapters", () => {
       };
 
       // Initial commit inserts blob, store_path, and pr_scope.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           storeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1169,7 +1165,7 @@ describe("portable Firn server & database adapters", () => {
       expect(batchResults.at(-1)).toEqual([1, 1, 1]);
 
       // Second store path sharing the exact same blob at the same timestamp skips both blob and pr_scope writes.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           storeHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -1181,14 +1177,14 @@ describe("portable Firn server & database adapters", () => {
 
       // markBlobGcBlocked skips duplicate writes with identical reason, updates when reason changes.
       const blobRow = await db.first<{ id: number }>("SELECT id FROM blobs");
-      await markBlobGcBlocked(trackedDb, blobRow!.id, "5000 downloads");
-      await markBlobGcBlocked(trackedDb, blobRow!.id, "5000 downloads");
-      await markBlobGcBlocked(trackedDb, blobRow!.id, "new reason");
+      await store.markBlobGcBlocked(String(blobRow!.id), "5000 downloads");
+      await store.markBlobGcBlocked(String(blobRow!.id), "5000 downloads");
+      await store.markBlobGcBlocked(String(blobRow!.id), "new reason");
 
       expect(runChanges).toEqual([1, 0, 1]);
 
       // Re-committing clears gc_blocked on the blob.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           storeHash: "cccccccccccccccccccccccccccccccc",
@@ -1200,7 +1196,7 @@ describe("portable Firn server & database adapters", () => {
       expect(batchResults.at(-1)).toEqual([1, 1, 1]);
 
       // Re-committing an unchanged store path within TOUCH_THROTTLE_SECONDS skips store_paths write.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           storeHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1212,7 +1208,7 @@ describe("portable Firn server & database adapters", () => {
       expect(batchResults.at(-1)).toEqual([0, 0, 0]);
 
       // Re-committing with changed metadata updates store_paths even within TOUCH_THROTTLE_SECONDS.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           narSize: 4096,
@@ -1225,7 +1221,7 @@ describe("portable Firn server & database adapters", () => {
       expect(batchResults.at(-1)).toEqual([0, 1, 0]);
 
       // Re-committing after TOUCH_THROTTLE_SECONDS refreshes last_accessed_at.
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ...baseRecord,
           narSize: 4096,
@@ -1239,38 +1235,36 @@ describe("portable Firn server & database adapters", () => {
 
       // cacheBlobVersionIds updates only when version changes.
       await expect(
-        cacheBlobVersionIds(trackedDb, [
-          { blobId: blobRow!.id, versionId: 777 },
+        store.cacheBlobVersionIds([
+          { blobId: String(blobRow!.id), versionId: 777 },
         ]),
       ).resolves.toBe(1);
       await expect(
-        cacheBlobVersionIds(trackedDb, [
-          { blobId: blobRow!.id, versionId: 777 },
+        store.cacheBlobVersionIds([
+          { blobId: String(blobRow!.id), versionId: 777 },
         ]),
       ).resolves.toBe(0);
 
       // evictExpiredPrScopes performs zero writes when nothing is expired.
       const writesBefore = writeCalls;
 
-      await expect(evictExpiredPrScopes(trackedDb, 500, false)).resolves.toBe(
-        0,
-      );
+      await expect(store.evictExpiredPrScopes(500, false)).resolves.toBe(0);
       expect(writeCalls).toBe(writesBefore);
 
       // Dry-run and actual eviction on expired PR scope.
       const expiredCutoff = 2000 + TOUCH_THROTTLE_SECONDS;
 
       await expect(
-        evictExpiredPrScopes(trackedDb, expiredCutoff, true),
+        store.evictExpiredPrScopes(expiredCutoff, true),
       ).resolves.toBe(3);
       expect(writeCalls).toBe(writesBefore);
 
       await expect(
-        evictExpiredPrScopes(trackedDb, expiredCutoff, false),
+        store.evictExpiredPrScopes(expiredCutoff, false),
       ).resolves.toBe(3);
       expect(writeCalls).toBe(writesBefore + 1);
       await expect(
-        evictExpiredPrScopes(trackedDb, expiredCutoff, false),
+        store.evictExpiredPrScopes(expiredCutoff, false),
       ).resolves.toBe(0);
     } finally {
       db.close();
@@ -1284,6 +1278,7 @@ describe("portable Firn server & database adapters", () => {
 
       let allCalls = 0;
       const trackedDb: typeof db = {
+        dialect: "sqlite",
         first: (...args) => db.first(...args),
         async all(...args) {
           allCalls += 1;
@@ -1294,13 +1289,14 @@ describe("portable Firn server & database adapters", () => {
         batch: (...args) => db.batch(...args),
         close: () => db.close(),
       };
+      const store = createSqlStore(trackedDb);
 
       const zeroHash =
         "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
       const liveHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
       const staleHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ownerId: "so1ve",
           scope: MAIN_SCOPE,
@@ -1321,10 +1317,10 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      await expect(store.evictStaleMainPaths(500, false)).resolves.toBe(0);
       expect(allCalls).toBe(0);
 
-      await commitEntries(trackedDb, [
+      await store.commitEntries([
         {
           ownerId: "so1ve",
           scope: MAIN_SCOPE,
@@ -1345,12 +1341,12 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(1);
+      await expect(store.evictStaleMainPaths(500, false)).resolves.toBe(1);
       expect(allCalls).toBe(1);
       await expect(
-        getNarInfo(db, MAIN_SCOPE, liveHash),
+        store.getNarInfo(MAIN_SCOPE, liveHash),
       ).resolves.not.toBeNull();
-      await expect(getNarInfo(db, MAIN_SCOPE, staleHash)).resolves.toBeNull();
+      await expect(store.getNarInfo(MAIN_SCOPE, staleHash)).resolves.toBeNull();
     } finally {
       db.close();
     }

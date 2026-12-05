@@ -2,7 +2,6 @@ import type { Context } from "hono";
 
 import { errorMessage } from "../../shared/format.ts";
 import type { AppBindings } from "../app.ts";
-import { deletePrScope } from "../db.ts";
 import { verifyWebhookSignature } from "../github.ts";
 import { log } from "../log.ts";
 
@@ -48,12 +47,13 @@ export async function handleWebhook(
   if (payload.action === "closed") {
     const owner = config.ownersByGithubId.get(payload.repository.owner.id);
     if (owner) {
-      const removed = await deletePrScope(
-        c.get("db"),
-        owner.name,
-        payload.repository.name,
-        payload.pull_request.number,
-      );
+      const removed = await c
+        .get("db")
+        .deletePrScope(
+          owner.name,
+          payload.repository.name,
+          payload.pull_request.number,
+        );
       log.info("cleaned PR overlay on pull_request closed webhook", {
         owner: owner.name,
         repo: payload.repository.name,

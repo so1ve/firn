@@ -14,6 +14,18 @@ jobs:
   check:
     name: TypeScript & Worker
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: firn
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: so1ve/workflows/setup-js@v1
         with:
@@ -21,7 +33,16 @@ jobs:
       - run: pnpm run cf-typegen
       - run: pnpm run build:action
       - run: git diff --exit-code action/dist
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d --name firn-mongodb -p 27017:27017 mongo:8 --replSet rs0 --bind_ip_all
+          until docker exec firn-mongodb mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' | grep -q 1; do sleep 1; done
+          docker exec firn-mongodb mongosh --quiet --eval 'rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27017" }] })'
+          until docker exec firn-mongodb mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true; do sleep 1; done
       - run: pnpm run check
+        env:
+          FIRN_TEST_POSTGRES_URL: postgres://postgres:firn@localhost:5432/postgres
+          FIRN_TEST_MONGODB_URL: mongodb://localhost:27017/firn?directConnection=true
       - run: pnpm exec wrangler deploy --dry-run
 
   nix:

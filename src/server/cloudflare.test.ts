@@ -29,13 +29,8 @@ import type {
   StorePathSummary,
 } from "../shared/protocol.ts";
 import { loadConfig } from "./config.ts";
-import {
-  commitEntries,
-  d1Adapter,
-  evictStaleMainPaths,
-  getNarInfo,
-  listUnreferencedBlobs,
-} from "./db.ts";
+import { d1Adapter } from "./db/d1.ts";
+import { createSqlStore } from "./db/sql.ts";
 
 interface MockVersion {
   id: number;
@@ -752,15 +747,13 @@ describe("firn worker", () => {
     expect(delMatching.status).toBe(200);
     await expect(delMatching.json()).resolves.toEqual({ removed: 1 });
     await expect(
-      getNarInfo(
-        d1Adapter(env.DB),
+      createSqlStore(d1Adapter(env.DB)).getNarInfo(
         MAIN_SCOPE,
         "11111111111111111111111111111111",
       ),
     ).resolves.toBeNull();
     await expect(
-      getNarInfo(
-        d1Adapter(env.DB),
+      createSqlStore(d1Adapter(env.DB)).getNarInfo(
         MAIN_SCOPE,
         "22222222222222222222222222222222",
       ),
@@ -774,8 +767,8 @@ describe("firn worker", () => {
     const zeroNarHash =
       "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
 
-    const db = d1Adapter(env.DB);
-    await commitEntries(db, [
+    const db = createSqlStore(d1Adapter(env.DB));
+    await db.commitEntries([
       {
         ownerId: "so1ve",
         scope: MAIN_SCOPE,
@@ -832,12 +825,12 @@ describe("firn worker", () => {
       },
     ]);
 
-    await expect(evictStaleMainPaths(db, 300, false)).resolves.toBe(1);
-    await expect(getNarInfo(db, MAIN_SCOPE, depHash)).resolves.not.toBeNull();
-    await expect(getNarInfo(db, MAIN_SCOPE, liveHash)).resolves.not.toBeNull();
-    await expect(getNarInfo(db, MAIN_SCOPE, orphanHash)).resolves.toBeNull();
+    await expect(db.evictStaleMainPaths(300, false)).resolves.toBe(1);
+    await expect(db.getNarInfo(MAIN_SCOPE, depHash)).resolves.not.toBeNull();
+    await expect(db.getNarInfo(MAIN_SCOPE, liveHash)).resolves.not.toBeNull();
+    await expect(db.getNarInfo(MAIN_SCOPE, orphanHash)).resolves.toBeNull();
 
-    const unref = await listUnreferencedBlobs(db, "so1ve");
+    const unref = await db.listUnreferencedBlobs("so1ve");
 
     expect(unref).toHaveLength(1);
     expect(unref[0]?.blobDigest).toBe("3".repeat(64));
@@ -1130,7 +1123,7 @@ describe("firn worker", () => {
     // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
     expect(round2.blobs_skipped).toBe(1);
     await expect(
-      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+      createSqlStore(d1Adapter(env.DB)).listUnreferencedBlobs("so1ve"),
     ).resolves.toEqual([]);
 
     const liveBlobRow = await d1Adapter(env.DB).first<{

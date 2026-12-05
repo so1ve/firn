@@ -9,8 +9,10 @@ import { Hono } from "hono";
 import { createApp } from "../server/app.ts";
 import { loadConfig } from "../server/config.ts";
 import { openLibsql } from "../server/db/libsql.ts";
-import { applyMigrations, openNodeSqlite } from "../server/db/sqlite.ts";
-import type { CloseableSqlDatabase } from "../server/db.ts";
+import { openRemoteStore, remoteStorageLabel } from "../server/db/remote.ts";
+import { openSqlStore } from "../server/db/sql.ts";
+import { openNodeSqlite } from "../server/db/sqlite.ts";
+import type { CloseableFirnStore } from "../server/db.ts";
 import { runGc } from "../server/gc.ts";
 import { log } from "../server/log.ts";
 import { errorMessage } from "../shared/format.ts";
@@ -27,11 +29,13 @@ const FILE_BACKED_ENV_KEYS = [
   "GITHUB_WEBHOOK_SECRET",
   "MANUAL_TOKENS_JSON",
   "ADMIN_TOKEN",
+  "DATABASE_URL",
   "LIBSQL_AUTH_TOKEN",
 ] as const;
 
 export interface DatabaseOptions {
   dbPath?: string | undefined;
+  databaseUrl?: string | undefined;
   libsqlUrl?: string | undefined;
   libsqlAuthToken?: string | undefined;
   env?: Record<string, string | undefined>;
@@ -65,16 +69,25 @@ export function resolveEnvWithFiles(
   return resolved;
 }
 
-function openDatabaseFromResolvedEnv(
+async function openDatabaseFromResolvedEnv(
   options: DatabaseOptions,
   env: Record<string, string | undefined>,
-): { db: CloseableSqlDatabase; storage: string } {
+): Promise<{ db: CloseableFirnStore; storage: string }> {
+  const databaseUrl = options.databaseUrl?.trim() || env.DATABASE_URL?.trim();
+  if (databaseUrl) {
+    return {
+      db: await openRemoteStore(databaseUrl),
+      storage: remoteStorageLabel(databaseUrl),
+    };
+  }
   const libsqlUrl = options.libsqlUrl?.trim() || env.LIBSQL_URL?.trim();
   if (libsqlUrl) {
     return {
-      db: openLibsql(
-        libsqlUrl,
-        options.libsqlAuthToken?.trim() || env.LIBSQL_AUTH_TOKEN?.trim(),
+      db: openSqlStore(
+        openLibsql(
+          libsqlUrl,
+          options.libsqlAuthToken?.trim() || env.LIBSQL_AUTH_TOKEN?.trim(),
+        ),
       ),
       storage: "libsql",
     };
@@ -82,20 +95,23 @@ function openDatabaseFromResolvedEnv(
   const dbPath =
     options.dbPath?.trim() || env.FIRN_DB_PATH?.trim() || "./firn.db";
 
-  return { db: openNodeSqlite(dbPath), storage: `sqlite:${dbPath}` };
+  return {
+    db: openSqlStore(openNodeSqlite(dbPath)),
+    storage: `sqlite:${dbPath}`,
+  };
 }
 
 export async function runDatabaseMigrations(
   options: DatabaseOptions,
 ): Promise<{ applied: string[]; storage: string }> {
-  const { db, storage } = openDatabaseFromResolvedEnv(
+  const { db, storage } = await openDatabaseFromResolvedEnv(
     options,
     resolveEnvWithFiles(options.env ?? process.env),
   );
   try {
-    return { applied: await applyMigrations(db), storage };
+    return { applied: await db.migrate(), storage };
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -110,9 +126,9 @@ export async function startNodeServer(
     Number.parseInt(env.GC_INTERVAL_MINUTES ?? "30", 10);
 
   const config = await loadConfig(env, { defaultMaxGcSubrequests: 10_000 });
-  const { db, storage } = openDatabaseFromResolvedEnv(options, env);
+  const { db, storage } = await openDatabaseFromResolvedEnv(options, env);
 
-  const applied = await applyMigrations(db);
+  const applied = await db.migrate();
   if (applied.length > 0) {
     log.info("applied database migrations", { applied });
   }
@@ -172,12 +188,12 @@ export async function startNodeServer(
   return {
     host,
     port: actualPort,
-    close: () => {
+    close: async () => {
       clearInterval(gcTimer);
 
-      return new Promise((resolve, reject) => {
+      try {
+        const { promise, resolve, reject } = Promise.withResolvers<void>();
         server.close((error) => {
-          db.close();
           if (error) {
             reject(error);
           } else {
@@ -187,7 +203,10 @@ export async function startNodeServer(
         if ("closeAllConnections" in server) {
           server.closeAllConnections();
         }
-      });
+        await promise;
+      } finally {
+        await db.close();
+      }
     },
   };
 }

@@ -14,12 +14,7 @@ import type { PublicKeysResponse } from "../../shared/protocol.ts";
 import type { AppBindings } from "../app.ts";
 import { isDatabaseOverloadedError, parsePrParams } from "../app.ts";
 import { ghcrRepository } from "../config.ts";
-import {
-  TOUCH_THROTTLE_SECONDS,
-  getBlobForDownload,
-  getNarInfo,
-  touchAccessedThrottled,
-} from "../db.ts";
+import { TOUCH_THROTTLE_SECONDS } from "../db.ts";
 import { acquirePullToken } from "../github.ts";
 import { log } from "../log.ts";
 
@@ -72,7 +67,7 @@ async function serveNarInfo(
     }
   }
 
-  const stored = await getNarInfo(c.get("readDb"), scope, storeHash);
+  const stored = await c.get("readDb").getNarInfo(scope, storeHash);
   if (!stored) {
     return c.text("narinfo not found", 404, { "Cache-Control": "no-store" });
   }
@@ -80,16 +75,17 @@ async function serveNarInfo(
   const now = unixNow();
   if (now - stored.lastAccessedAt >= TOUCH_THROTTLE_SECONDS) {
     c.get("waitUntil")(
-      touchAccessedThrottled(c.get("db"), stored.id, now).catch(
-        (error: unknown) => {
+      c
+        .get("db")
+        .touchAccessedThrottled(stored.id, now)
+        .catch((error: unknown) => {
           if (!isDatabaseOverloadedError(error)) {
             log.warn("failed to update last_accessed_at", {
               id: stored.id,
               error: errorMessage(error),
             });
           }
-        },
-      ),
+        }),
     );
   }
 
@@ -131,7 +127,7 @@ async function serveNar(
     return c.text("invalid nar digest", 404);
   }
 
-  const blob = await getBlobForDownload(c.get("readDb"), scope, digestHex);
+  const blob = await c.get("readDb").getBlobForDownload(scope, digestHex);
   if (!blob) {
     return c.text("nar blob not found", 404);
   }

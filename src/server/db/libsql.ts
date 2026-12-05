@@ -6,7 +6,7 @@ import type {
   SqlParam,
   SqlRunResult,
   SqlStatement,
-} from "../db.ts";
+} from "./sql.ts";
 
 export const normalizeLibsqlHttpUrl = (rawUrl: string): string =>
   rawUrl
@@ -52,6 +52,7 @@ export function openLibsql(
   }
 
   return {
+    dialect: "sqlite",
     first: <T>(sql: string, params: readonly SqlParam[] = []) =>
       withStream(async (stream) => {
         const result = await stream.queryRow([sql, [...params]]);

@@ -3,7 +3,7 @@ import { Hono } from "hono";
 
 import { errorMessage } from "../shared/format.ts";
 import type { LoadedConfig } from "./config.ts";
-import type { SqlDatabase } from "./db.ts";
+import type { FirnStore } from "./db.ts";
 import { log } from "./log.ts";
 import {
   handleAdminDeletePaths,
@@ -55,8 +55,8 @@ export const isDatabaseOverloadedError = (error: unknown): boolean =>
     DB_OVERLOADED_RE.test(errorMessage(error.cause)));
 
 export interface AppContext {
-  db: SqlDatabase;
-  readDb?: SqlDatabase;
+  db: FirnStore;
+  readDb?: FirnStore;
   edgeCache?: EdgeCache;
   config: LoadedConfig;
   waitUntil?: (promise: Promise<unknown>) => void;
@@ -65,8 +65,8 @@ export interface AppContext {
 export interface AppBindings<E extends object = object> {
   Bindings: E;
   Variables: {
-    db: SqlDatabase;
-    readDb: SqlDatabase;
+    db: FirnStore;
+    readDb: FirnStore;
     edgeCache: EdgeCache | undefined;
     config: LoadedConfig;
     waitUntil: (promise: Promise<unknown>) => void;
