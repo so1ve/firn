@@ -2,7 +2,7 @@
   "name": "firn",
   "private": true,
   "version": "1.4.0",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.26.0",
   "author": "Ray <i@mk1.io> (https://github.com/so1ve/)",
   "type": "module",
   "description": "Nix binary cache index for GHCR with PR overlays, closure-safe GC, and OIDC CI uploads",
