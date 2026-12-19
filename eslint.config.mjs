@@ -2,11 +2,11 @@ import { so1ve } from "@so1ve/eslint-config";
 
 export default so1ve({
   ignores: [
+    "**/.cloudflare/**",
     "**/.devenv/**",
     "**/.direnv/**",
-    "**/.wrangler/**",
     "action/dist/**",
-    "worker-configuration.d.ts",
+    "dist/**",
   ],
   typescript: {
     overrides: {

@@ -1,6 +1,6 @@
 /action/dist
+/dist
 /flake.lock
 /devenv.lock
 /pnpm-lock.yaml
-/worker-configuration.d.ts
-/.wrangler
+/.cloudflare

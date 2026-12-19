@@ -16,7 +16,7 @@ export interface Migration {
   statements: readonly string[];
 }
 
-export const SQLITE_BIND_CHUNK = 500;
+const SQLITE_BIND_CHUNK = 500;
 
 export const DEFAULT_MIGRATIONS_DIR = path.resolve(
   import.meta.dirname,

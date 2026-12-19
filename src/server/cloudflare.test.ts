@@ -29,7 +29,6 @@ import type {
   StorePathSummary,
 } from "../shared/protocol.ts";
 import { loadConfig } from "./config.ts";
-import type { SqlDatabase } from "./db.ts";
 import {
   commitEntries,
   d1Adapter,
@@ -37,6 +36,8 @@ import {
   getNarInfo,
   listUnreferencedBlobs,
 } from "./db.ts";
+import type { HranaPipelineRequestBody } from "./hrana-test-helper.ts";
+import { createMockHranaServer } from "./hrana-test-helper.ts";
 
 interface MockVersion {
   id: number;
@@ -303,203 +304,6 @@ const createMockFetch =
     throw new Error(`unhandled mock fetch ${method} ${req.url}`);
   };
 
-interface HranaPipelineRequestBody {
-  requests: (
-    | {
-        type: "execute";
-        stmt: {
-          sql: string;
-          args?: { type: string; value?: string }[];
-          want_rows?: boolean;
-        };
-      }
-    | {
-        type: "batch";
-        batch: {
-          steps: {
-            stmt: {
-              sql: string;
-              args?: { type: string; value?: string }[];
-            };
-          }[];
-        };
-      }
-    | { type: "close" }
-  )[];
-}
-
-function createMockHranaFetch(backing: SqlDatabase) {
-  let pipelineCalls = 0;
-  const authHeaders: (string | null)[] = [];
-  const executeParamCounts: number[] = [];
-
-  const decodeArg = (arg: { type: string; value?: string }) =>
-    arg.type === "null"
-      ? null
-      : arg.type === "integer" || arg.type === "float"
-        ? Number(arg.value)
-        : (arg.value ?? "");
-
-  function encodeVal(val: unknown) {
-    if (val === null || val === undefined) {
-      return { type: "null" };
-    }
-    if (typeof val === "number") {
-      return Number.isInteger(val)
-        ? { type: "integer", value: String(val) }
-        : { type: "float", value: val };
-    }
-
-    return { type: "text", value: String(val) };
-  }
-
-  async function queryAllRows(
-    sql: string,
-    params: (string | number | null)[],
-  ): Promise<Record<string, unknown>[]> {
-    if (params.length <= 80) {
-      return backing.all<Record<string, unknown>>(sql, params);
-    }
-
-    // D1 caps bound variables at 100 per query; split large IN (...) lists inside the test mock
-    const inMatch = /^(.*\bIN\s*\()(\?\d+(?:\s*,\s*\?\d+)*)(\).*)$/is.exec(sql);
-    if (!inMatch) {
-      return backing.all<Record<string, unknown>>(sql, params);
-    }
-
-    const [, prefix, placeholderList, suffix] = inMatch;
-    const indices = placeholderList
-      .split(",")
-      .map((part) => Number(part.trim().slice(1)));
-    const firstIdx = indices[0];
-    const headParams = params.slice(0, firstIdx - 1);
-    const inParams = params.slice(firstIdx - 1, firstIdx - 1 + indices.length);
-    const tailParams = params.slice(firstIdx - 1 + indices.length);
-    const rows: Record<string, unknown>[] = [];
-
-    for (let i = 0; i < inParams.length; i += 80) {
-      const sub = inParams.slice(i, i + 80);
-      const subPlaceholders = sub
-        .map((_, idx) => `?${firstIdx + idx}`)
-        .join(", ");
-      const delta = inParams.length - sub.length;
-      const shiftedSuffix = suffix.replace(
-        /\?(\d+)/g,
-        (_, n: string) => `?${Number(n) - delta}`,
-      );
-      rows.push(
-        ...(await backing.all<Record<string, unknown>>(
-          `${prefix}${subPlaceholders}${shiftedSuffix}`,
-          [...headParams, ...sub, ...tailParams],
-        )),
-      );
-    }
-
-    return rows;
-  }
-
-  async function execSql(
-    sql: string,
-    args: { type: string; value?: string }[] = [],
-    wantRows = false,
-  ) {
-    const params = args.map(decodeArg);
-    const trimmed = sql.trim().toUpperCase();
-    if (
-      trimmed === "BEGIN IMMEDIATE" ||
-      trimmed === "COMMIT" ||
-      trimmed === "ROLLBACK"
-    ) {
-      return {
-        cols: [],
-        rows: [],
-        affected_row_count: 0,
-        last_insert_rowid: null,
-      };
-    }
-    if (wantRows || trimmed.startsWith("SELECT")) {
-      const rows = await queryAllRows(sql, params);
-      const cols =
-        rows.length > 0
-          ? Object.keys(rows[0]).map((name) => ({ name, decltype: null }))
-          : [];
-
-      return {
-        cols,
-        rows: rows.map((row) => cols.map((c) => encodeVal(row[c.name]))),
-        affected_row_count: 0,
-        last_insert_rowid: null,
-      };
-    }
-    const res = await backing.run(sql, params);
-
-    return {
-      cols: [],
-      rows: [],
-      affected_row_count: res.changes,
-      last_insert_rowid: null,
-    };
-  }
-
-  async function handleRequest(req: Request): Promise<Response> {
-    pipelineCalls += 1;
-    authHeaders.push(req.headers.get("authorization"));
-    const body = await req.json<HranaPipelineRequestBody>();
-    const results = [];
-
-    for (const item of body.requests) {
-      if (item.type === "close") {
-        results.push({ type: "ok", response: { type: "close" } });
-      } else if (item.type === "execute") {
-        executeParamCounts.push(item.stmt.args?.length ?? 0);
-        results.push({
-          type: "ok",
-          response: {
-            type: "execute",
-            result: await execSql(
-              item.stmt.sql,
-              item.stmt.args,
-              item.stmt.want_rows,
-            ),
-          },
-        });
-      } else {
-        const stepResults = [];
-        for (const step of item.batch.steps) {
-          stepResults.push(
-            step.stmt.sql.trim().toUpperCase() === "ROLLBACK"
-              ? null
-              : await execSql(step.stmt.sql, step.stmt.args),
-          );
-        }
-        results.push({
-          type: "ok",
-          response: {
-            type: "batch",
-            result: {
-              step_results: stepResults,
-              step_errors: stepResults.map(() => null),
-            },
-          },
-        });
-      }
-    }
-
-    return Response.json({ baton: null, base_url: null, results });
-  }
-
-  return {
-    handleRequest,
-    getPipelineCalls: () => pipelineCalls,
-    resetCounters: () => {
-      pipelineCalls = 0;
-      executeParamCounts.length = 0;
-    },
-    authHeaders,
-    executeParamCounts,
-  };
-}
-
 describe("firn worker", () => {
   let mainKey: SigningKeyPair;
   let prKey: SigningKeyPair;
@@ -626,8 +430,12 @@ describe("firn worker", () => {
   }
 
   beforeEach(async () => {
+    const d1 = env.DB;
+    if (!d1) {
+      throw new Error("expected Miniflare test DB binding");
+    }
     await applyD1Migrations(
-      env.DB,
+      d1,
       (
         env as unknown as {
           TEST_MIGRATIONS: Parameters<typeof applyD1Migrations>[1];
@@ -650,6 +458,7 @@ describe("firn worker", () => {
     vi.stubGlobal("fetch", createMockFetch(rsa.jwk, store));
 
     testEnv = Object.assign({}, env, {
+      DB: d1,
       PUBLIC_BASE_URL: "https://cache.so1ve.dev",
       GC_PR_TTL_DAYS: "3",
       GC_MAIN_LRU_DAYS: "15",
@@ -957,14 +766,14 @@ describe("firn worker", () => {
     await expect(delMatching.json()).resolves.toEqual({ removed: 1 });
     await expect(
       getNarInfo(
-        d1Adapter(env.DB),
+        d1Adapter(testEnv.DB),
         MAIN_SCOPE,
         "11111111111111111111111111111111",
       ),
     ).resolves.toBeNull();
     await expect(
       getNarInfo(
-        d1Adapter(env.DB),
+        d1Adapter(testEnv.DB),
         MAIN_SCOPE,
         "22222222222222222222222222222222",
       ),
@@ -978,7 +787,7 @@ describe("firn worker", () => {
     const zeroNarHash =
       "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
 
-    const db = d1Adapter(env.DB);
+    const db = d1Adapter(testEnv.DB);
     await commitEntries(db, [
       {
         ownerId: "so1ve",
@@ -1372,10 +1181,10 @@ describe("firn worker", () => {
     // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
     expect(round2.blobs_skipped).toBe(1);
     await expect(
-      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+      listUnreferencedBlobs(d1Adapter(testEnv.DB), "so1ve"),
     ).resolves.toEqual([]);
 
-    const liveBlobRow = await d1Adapter(env.DB).first<{
+    const liveBlobRow = await d1Adapter(testEnv.DB).first<{
       ghcr_version_id: number | null;
     }>("SELECT ghcr_version_id FROM blobs WHERE blob_digest = ?1", [
       liveBlobHex,
@@ -1867,7 +1676,7 @@ describe("firn worker", () => {
     await runScheduled();
 
     await expect(
-      listUnreferencedBlobs(d1Adapter(env.DB), "so1ve"),
+      listUnreferencedBlobs(d1Adapter(testEnv.DB), "so1ve"),
     ).resolves.toEqual([]);
     expect(store.deletedVersions).toHaveLength(1);
     // 1 list call from the first daily orphan sweep + 1 to resolve the PR blob version ID.
@@ -1949,7 +1758,7 @@ describe("firn worker", () => {
     );
 
     // Backdate last_accessed_at so a direct /nar/*.nar.zst download (without .narinfo lookup) triggers touch.
-    await d1Adapter(env.DB).run(
+    await d1Adapter(testEnv.DB).run(
       "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
       [hash],
     );
@@ -1958,10 +1767,11 @@ describe("firn worker", () => {
 
     expect(narRes.status).toBe(302);
 
-    const updated = await d1Adapter(env.DB).first<{ last_accessed_at: number }>(
-      "SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1",
-      [hash],
-    );
+    const updated = await d1Adapter(testEnv.DB).first<{
+      last_accessed_at: number;
+    }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
+      hash,
+    ]);
 
     expect(updated!.last_accessed_at).toBeGreaterThan(100);
 
@@ -1988,7 +1798,9 @@ describe("firn worker", () => {
   });
 
   it("runs Worker on LIBSQL_URL without D1, honoring cache overrides, edge cache, budget 20 GC, and 500-param chunks", async () => {
-    const hrana = createMockHranaFetch(d1Adapter(env.DB));
+    const hrana = createMockHranaServer(d1Adapter(testEnv.DB), {
+      maxInParams: 80,
+    });
     const baseFetch = createMockFetch(rsa.jwk, store);
     vi.stubGlobal(
       "fetch",
@@ -2067,7 +1879,7 @@ describe("firn worker", () => {
 
     // Backdate last_accessed_at by 10s: skipped when throttle=60, updated when throttle=5
     const backdatedTs = unixNow() - 10;
-    await d1Adapter(env.DB).run(
+    await d1Adapter(testEnv.DB).run(
       "UPDATE store_paths SET last_accessed_at = ?1 WHERE store_hash = ?2",
       [backdatedTs, hash],
     );
@@ -2080,7 +1892,7 @@ describe("firn worker", () => {
 
     expect(highThrottleNar.status).toBe(302);
 
-    const untouchedRow = await d1Adapter(env.DB).first<{
+    const untouchedRow = await d1Adapter(testEnv.DB).first<{
       last_accessed_at: number;
     }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
       hash,
@@ -2096,13 +1908,24 @@ describe("firn worker", () => {
 
     expect(lowThrottleNar.status).toBe(302);
 
-    const touchedRow = await d1Adapter(env.DB).first<{
+    const touchedRow = await d1Adapter(testEnv.DB).first<{
       last_accessed_at: number;
     }>("SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1", [
       hash,
     ]);
 
     expect(touchedRow!.last_accessed_at).toBeGreaterThan(backdatedTs);
+
+    // Same-second hit with TOUCH_THROTTLE_SECONDS=0 skips no-op DB write (only 1 Hrana lookup)
+    hrana.resetCounters();
+    const zeroThrottleNar = await callWorker(
+      `/nar/${blobHex}.nar.zst`,
+      undefined,
+      { ...libsqlEnv, TOUCH_THROTTLE_SECONDS: "0" },
+    );
+
+    expect(zeroThrottleNar.status).toBe(302);
+    expect(hrana.getPipelineCalls()).toBe(1);
 
     // 505 store paths -> ceil(505 / 500) = 2 Hrana queries instead of ceil(505 / 80) = 7
     const bulkPaths = [storePath];
@@ -2155,7 +1978,7 @@ describe("firn worker", () => {
     expect(store.deletedVersions).toHaveLength(17);
   });
 
-  it("returns 429 on Hrana 429/SQLITE_BUSY and 500 when both DB and LIBSQL_URL are missing", async () => {
+  it("returns 429 on Hrana 429/SQLITE_BUSY and 500 without leaking secrets on invalid or missing DB config", async () => {
     const baseFetch = createMockFetch(rsa.jwk, store);
     let hranaMode: "http-429" | "sqlite-busy" = "http-429";
 
@@ -2183,7 +2006,7 @@ describe("firn worker", () => {
                 : {
                     type: "error",
                     error: {
-                      message: "SQLITE_BUSY: database is locked",
+                      message: "busy",
                       code: "SQLITE_BUSY",
                     },
                   },
@@ -2236,5 +2059,22 @@ describe("firn worker", () => {
     await expect(misconfiguredRes.text()).resolves.toContain(
       "Cloudflare Worker requires either a D1 database binding (DB) or LIBSQL_URL",
     );
+
+    const invalidUrlRes = await callWorker(
+      "/44444444444444444444444444444444.narinfo",
+      undefined,
+      {
+        ...testEnv,
+        DB: undefined,
+        LIBSQL_URL: "secret-token-without-scheme",
+      },
+    );
+
+    expect(invalidUrlRes.status).toBe(500);
+
+    const invalidUrlBody = await invalidUrlRes.text();
+
+    expect(invalidUrlBody).toContain("invalid LIBSQL_URL");
+    expect(invalidUrlBody).not.toContain("secret-token-without-scheme");
   });
 });

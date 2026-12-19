@@ -28,11 +28,10 @@ and include `inputs.firn.packages.${system}.default` in `environment.systemPacka
 
 ## Deploy (Cloudflare Workers + D1 / libSQL)
 
-Keep [wrangler.jsonc](wrangler.jsonc) unmodified so upstream binding and routing
-updates merge cleanly. Instance-specific values (`database_id`, custom domains,
-`PUBLIC_BASE_URL`, `OWNERS_JSON`) live in GitHub repository variables,
-Cloudflare dashboard variables (preserved via `keep_vars: true`), or a
-gitignored `wrangler.local.jsonc`.
+Keep [cloudflare.config.ts](cloudflare.config.ts) unmodified so upstream binding
+and routing updates merge cleanly. Instance-specific values (`FIRN_D1_DATABASE_ID`,
+`FIRN_CUSTOM_DOMAIN`, `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`) live in GitHub
+repository variables or a gitignored `.env.local` file.
 
 ### Fork + GitHub Actions (Recommended)
 
@@ -52,14 +51,15 @@ gitignored `wrangler.local.jsonc`.
      `FIRN_TOUCH_THROTTLE_SECONDS`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
 5. Configure the secrets below in the Cloudflare dashboard or via
-   `wrangler secret put`.
+   `cf workers secrets update`.
 
 > **Turso / libSQL (`sqld` / `libsql-server`) instead of D1**: Skip D1 creation,
 > set repository variable `FIRN_LIBSQL_URL` (or repository secret `LIBSQL_URL`
 > if keeping the URL or embedded credentials private) and repository secret
 > `LIBSQL_AUTH_TOKEN` (if required) instead of `FIRN_D1_DATABASE_ID`
-> ([scripts/deploy-worker.ts](scripts/deploy-worker.ts) omits the D1 binding and
-> applies `migrations/` over Hrana HTTP), and set `LIBSQL_AUTH_TOKEN` (plus
+> ([cloudflare.config.ts](cloudflare.config.ts) omits the D1 binding and
+> [.github/workflows/deploy.yml](.github/workflows/deploy.yml) applies
+> `migrations/` over Hrana HTTP), and set `LIBSQL_AUTH_TOKEN` (plus
 > `LIBSQL_URL` if kept secret) in Worker secrets.
 
 To stay up to date in a fork or one-click clone, use **Sync fork** on GitHub or
@@ -70,11 +70,11 @@ run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/so1ve/firn)
 
 Cloudflare automatically provisions the D1 database (`DB`) and deploys the
-Worker. After the first deploy, set the variables and secrets below in the
-Cloudflare dashboard and set the Workers Builds deploy command to
-`pnpm run deploy` so future builds apply `migrations/` automatically.
+Worker. After the first deploy, set the `FIRN_*` build variables and runtime
+secrets below in the Cloudflare dashboard, and apply `migrations/` with
+`pnpm exec cf d1 migrations apply <your-d1-database-id>`.
 
-### Local CLI deploy (`wrangler.local.jsonc`)
+### Local CLI deploy (`.env.local`)
 
 #### 1. Generate signing keys
 
@@ -86,47 +86,47 @@ firn keygen cache.example.com-1 -s main.key -p main.pub
 firn keygen cache.example.com-pr-1 -s pr.key -p pr.pub
 ```
 
-#### 2. Create D1 and `wrangler.local.jsonc`
+#### 2. Create D1 and `.env.local`
 
 ```sh
-pnpm exec wrangler d1 create firn
+pnpm exec cf d1 create --name firn
 ```
 
-Create a gitignored `wrangler.local.jsonc` containing only your instance
-overrides:
+Create a gitignored `.env.local` containing only your instance overrides:
 
-```jsonc
-{
-  "d1_databases": [{ "binding": "DB", "database_id": "<your-d1-database-id>" }],
-  "routes": [{ "pattern": "cache.example.com", "custom_domain": true }],
-  "vars": {
-    "PUBLIC_BASE_URL": "https://cache.example.com",
-    "OWNERS_JSON": "[...]",
-  },
-}
+```dotenv
+FIRN_D1_DATABASE_ID=<your-d1-database-id>
+FIRN_CUSTOM_DOMAIN=cache.example.com
+FIRN_PUBLIC_BASE_URL=https://cache.example.com
+FIRN_OWNERS_JSON='[...]'
 ```
 
 To use Turso or any libSQL / Hrana HTTP service (`sqld` / `libsql-server`)
-instead of D1, skip `wrangler d1 create`, set `"d1_databases": []` in
-`wrangler.local.jsonc`, and upload `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` as
-Wrangler secrets in step 3 (or set `LIBSQL_URL` in `vars`).
+instead of D1, skip `cf d1 create`, set `FIRN_LIBSQL_URL` (or `LIBSQL_URL` if
+keeping the URL secret) in `.env.local` instead of `FIRN_D1_DATABASE_ID`, and
+upload `LIBSQL_AUTH_TOKEN` (plus `LIBSQL_URL` if kept secret) as Worker secrets
+in step 3.
 
-Environment variables (`vars`):
+Environment variables (`vars` in runtime, configured via `FIRN_*` above):
 
-- `PUBLIC_BASE_URL`: public HTTPS URL of the cache (also used as the OIDC
-  audience).
-- `GC_PR_TTL_DAYS` / `GC_MAIN_LRU_DAYS`: PR expiry (default `3`) and
-  closure-safe main LRU (default `15`).
-- `GC_MAX_SUBREQUESTS`: max GitHub API subrequests per GC invocation (default
-  `40` with D1, `20` with `LIBSQL_URL` on Cloudflare Workers Free; increase on
-  Workers Paid, e.g. `800`).
-- `MAIN_NARINFO_MAX_AGE`: `Cache-Control` `max-age` in seconds for main-cache
-  `.narinfo` responses (optional; default `3600`).
-- `TOUCH_THROTTLE_SECONDS`: minimum interval in seconds between
-  `last_accessed_at` updates on cache hits (optional; default `86400`).
-- `GITHUB_APP_ID`: numeric GitHub App ID (optional; required for local manual
-  pushes and private GHCR package pull fallback).
-- `OWNERS_JSON`: JSON array of allowed GitHub users/orgs, for example:
+- `PUBLIC_BASE_URL` (`FIRN_PUBLIC_BASE_URL`): public HTTPS URL of the cache
+  (also used as the OIDC audience; defaults to `https://<first custom domain>`).
+- `GC_PR_TTL_DAYS` / `GC_MAIN_LRU_DAYS` (`FIRN_GC_PR_TTL_DAYS` /
+  `FIRN_GC_MAIN_LRU_DAYS`): PR expiry (default `3`) and closure-safe main LRU
+  (default `15`).
+- `GC_MAX_SUBREQUESTS` (`FIRN_GC_MAX_SUBREQUESTS`): max GitHub API subrequests
+  per GC invocation (default `40` with D1, `20` with `LIBSQL_URL` on Cloudflare
+  Workers Free; increase on Workers Paid, e.g. `800`).
+- `MAIN_NARINFO_MAX_AGE` (`FIRN_MAIN_NARINFO_MAX_AGE`): `Cache-Control`
+  `max-age` in seconds for main-cache `.narinfo` responses (optional; default
+  `3600`).
+- `TOUCH_THROTTLE_SECONDS` (`FIRN_TOUCH_THROTTLE_SECONDS`): minimum interval in
+  seconds between `last_accessed_at` updates on cache hits (optional; default
+  `86400`).
+- `GITHUB_APP_ID` (`FIRN_GITHUB_APP_ID`): numeric GitHub App ID (optional;
+  required for local manual pushes and private GHCR package pull fallback).
+- `OWNERS_JSON` (`FIRN_OWNERS_JSON`): JSON array of allowed GitHub users/orgs,
+  for example:
 
 ```json
 [
@@ -157,27 +157,27 @@ must also be listed in `allowed_repos`).
 > write** and **Pull requests: Read-only**, subscribe to `Pull request` events,
 > and point the webhook URL to `https://cache.example.com/api/v1/webhooks/github`.
 
-#### 3. Upload secrets and deploy
+#### 3. Apply migrations, deploy, and upload secrets
 
 See [.dev.vars.example](.dev.vars.example) for local development. In production,
-set secrets via Wrangler and deploy (`pnpm run deploy` applies migrations and
-deploys the Worker):
+apply migrations, deploy the Worker, and configure secrets via `cf`:
 
 ```sh
-pnpm exec wrangler secret put MAIN_SIGNING_KEY < main.key
-pnpm exec wrangler secret put PR_SIGNING_KEY < pr.key
-pnpm exec wrangler secret put GITHUB_PACKAGES_TOKEN
-pnpm exec wrangler secret put GITHUB_APP_PRIVATE_KEY < github-app.pem
-pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
-pnpm exec wrangler secret put MANUAL_TOKENS_JSON
-pnpm exec wrangler secret put ADMIN_TOKEN
+pnpm exec cf d1 migrations apply <your-d1-database-id>
 pnpm run deploy
+pnpm exec cf workers secrets update MAIN_SIGNING_KEY --worker firn --type secret_text < main.key
+pnpm exec cf workers secrets update PR_SIGNING_KEY --worker firn --type secret_text < pr.key
+pnpm exec cf workers secrets update GITHUB_PACKAGES_TOKEN --worker firn
+pnpm exec cf workers secrets update GITHUB_APP_PRIVATE_KEY --worker firn --type secret_text < github-app.pem
+pnpm exec cf workers secrets update GITHUB_WEBHOOK_SECRET --worker firn
+pnpm exec cf workers secrets update MANUAL_TOKENS_JSON --worker firn
+pnpm exec cf workers secrets update ADMIN_TOKEN --worker firn
 ```
 
-When using Turso or libSQL instead of D1, also include `LIBSQL_AUTH_TOKEN`
-(and `LIBSQL_URL` if not in `vars`) in your Wrangler secrets, and apply
-`migrations/*.sql` separately with `firn migrate` if `LIBSQL_URL` is not in
-`vars` or your deploy shell environment.
+When using Turso or libSQL instead of D1, apply `migrations/*.sql` with
+`firn migrate --libsql-url ... --libsql-auth-token ...` instead of
+`cf d1 migrations apply`, and upload `LIBSQL_AUTH_TOKEN` (plus `LIBSQL_URL` if
+not set via `FIRN_LIBSQL_URL`) with `cf workers secrets update`.
 
 > **High-concurrency CI tip**: Enable **Read Replication** on the D1 database in
 > the Cloudflare dashboard. Firn automatically routes read-only cache lookups

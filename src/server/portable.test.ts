@@ -18,13 +18,9 @@ import { createWebApp } from "../entry/web.ts";
 import { MAIN_SCOPE, prScope } from "../shared/format.ts";
 import { SigningKeyPair, unixNow } from "../shared/nix-format.ts";
 import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
-import { createApp } from "./app.ts";
+import { createApp, isDatabaseOverloadedError } from "./app.ts";
 import { loadConfig } from "./config.ts";
-import {
-  normalizeLibsqlHttpUrl,
-  openLibsql,
-  resolveLibsqlEndpoint,
-} from "./db/libsql.ts";
+import { openLibsql, resolveLibsqlEndpoint } from "./db/libsql.ts";
 import {
   applyMigrations,
   loadMigrations,
@@ -47,6 +43,7 @@ import {
   listUnreferencedBlobs,
   markBlobGcBlocked,
 } from "./db.ts";
+import { createMockHranaServer } from "./hrana-test-helper.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(import.meta.dirname, "../cli/index.ts");
@@ -201,13 +198,7 @@ describe("portable Firn server & database adapters", () => {
     }
   });
 
-  it("resolves libsql endpoints, query tokens, TLS flags, and rejects invalid schemes", () => {
-    expect(normalizeLibsqlHttpUrl("libsql://firn-org.turso.io")).toBe(
-      "https://firn-org.turso.io",
-    );
-    expect(normalizeLibsqlHttpUrl("http://127.0.0.1:8080")).toBe(
-      "http://127.0.0.1:8080",
-    );
+  it("resolves libsql endpoints, query tokens, TLS flags, subpaths, and rejects invalid URLs", () => {
     expect(resolveLibsqlEndpoint("libsql://firn-org.turso.io")).toEqual({
       url: "https://firn-org.turso.io",
       authToken: undefined,
@@ -229,7 +220,7 @@ describe("portable Firn server & database adapters", () => {
       authToken: undefined,
     });
     expect(resolveLibsqlEndpoint("wss://sqld.example.com/db")).toEqual({
-      url: "https://sqld.example.com/db",
+      url: "https://sqld.example.com/db/",
       authToken: undefined,
     });
     expect(
@@ -241,8 +232,16 @@ describe("portable Firn server & database adapters", () => {
     expect(
       resolveLibsqlEndpoint("https://sqld.example.com/ns?jwt=url-jwt&mode=ro"),
     ).toEqual({
-      url: "https://sqld.example.com/ns?mode=ro",
+      url: "https://sqld.example.com/ns/?mode=ro",
       authToken: "url-jwt",
+    });
+    expect(
+      resolveLibsqlEndpoint(
+        "libsql://host:8080?authToken=first-token&jwt=second-token",
+      ),
+    ).toEqual({
+      url: "https://host:8080",
+      authToken: "first-token",
     });
     expect(
       resolveLibsqlEndpoint(
@@ -268,160 +267,42 @@ describe("portable Firn server & database adapters", () => {
     });
 
     expect(() => resolveLibsqlEndpoint("ftp://firn-org.turso.io")).toThrow(
-      /unsupported libSQL URL scheme/,
+      /unsupported LIBSQL_URL scheme/,
     );
-    expect(() => resolveLibsqlEndpoint("firn-org.turso.io")).toThrow(
+    expect(() => resolveLibsqlEndpoint("secret-without-scheme")).toThrow(
       /expected a scheme/,
     );
-    expect(() => normalizeLibsqlHttpUrl("ftp://firn-org.turso.io")).toThrow();
+    expect(() => resolveLibsqlEndpoint("secret-without-scheme")).not.toThrow(
+      /secret-without-scheme/,
+    );
+    expect(() =>
+      resolveLibsqlEndpoint("https://user:pass@sqld.example.com"),
+    ).toThrow(/HTTP Basic credentials/);
     expect(() =>
       resolveLibsqlEndpoint("libsql://host:8080?tls=invalid"),
     ).toThrow(/unsupported libsql tls parameter/);
+
+    // Non-DB HTTP 429s (e.g. GHCR / GitHub) must not be misclassified as database overload
+    expect(
+      isDatabaseOverloadedError(
+        new Error("GitHub API failed (429): Too Many Requests"),
+      ),
+    ).toBeFalsy();
   });
 
-  it("executes queries + batches over Hrana HTTP with optional auth tokens", async () => {
+  it("executes queries + batches over Hrana HTTP with single-roundtrip close, subpath prefix, and optional auth tokens", async () => {
     const backing = openNodeSqlite(":memory:");
-    let pipelineRequests = 0;
-    const authHeaders: (string | null)[] = [];
-
+    const hrana = createMockHranaServer(backing);
     const hranaFetch = (async (
       input: RequestInfo | URL,
       init?: RequestInit,
     ) => {
       const req = input instanceof Request ? input : new Request(input, init);
-      if (new URL(req.url).pathname !== "/v2/pipeline") {
+      if (!new URL(req.url).pathname.endsWith("/v2/pipeline")) {
         return new Response("not found", { status: 404 });
       }
-      pipelineRequests += 1;
-      authHeaders.push(req.headers.get("authorization"));
 
-      const body = await req.json<{
-        requests: (
-          | {
-              type: "execute";
-              stmt: {
-                sql: string;
-                args?: { type: string; value?: string }[];
-                want_rows?: boolean;
-              };
-            }
-          | {
-              type: "batch";
-              batch: {
-                steps: {
-                  stmt: {
-                    sql: string;
-                    args?: { type: string; value?: string }[];
-                  };
-                }[];
-              };
-            }
-          | { type: "close" }
-        )[];
-      }>();
-
-      const decodeArg = (arg: { type: string; value?: string }) =>
-        arg.type === "null"
-          ? null
-          : arg.type === "integer" || arg.type === "float"
-            ? Number(arg.value)
-            : (arg.value ?? "");
-
-      function encodeVal(val: unknown) {
-        if (val === null || val === undefined) {
-          return { type: "null" };
-        }
-        if (typeof val === "number") {
-          return Number.isInteger(val)
-            ? { type: "integer", value: String(val) }
-            : { type: "float", value: val };
-        }
-
-        return { type: "text", value: String(val) };
-      }
-
-      async function execSql(
-        sql: string,
-        args: { type: string; value?: string }[] = [],
-        wantRows = false,
-      ) {
-        const params = args.map(decodeArg);
-        const trimmed = sql.trim().toUpperCase();
-        if (
-          trimmed === "BEGIN IMMEDIATE" ||
-          trimmed === "COMMIT" ||
-          trimmed === "ROLLBACK"
-        ) {
-          return {
-            cols: [],
-            rows: [],
-            affected_row_count: 0,
-            last_insert_rowid: null,
-          };
-        }
-        if (wantRows || trimmed.startsWith("SELECT")) {
-          const rows = await backing.all<Record<string, unknown>>(sql, params);
-          const cols =
-            rows.length > 0
-              ? Object.keys(rows[0]).map((name) => ({ name, decltype: null }))
-              : [];
-
-          return {
-            cols,
-            rows: rows.map((row) => cols.map((c) => encodeVal(row[c.name]))),
-            affected_row_count: 0,
-            last_insert_rowid: null,
-          };
-        }
-        const res = await backing.run(sql, params);
-
-        return {
-          cols: [],
-          rows: [],
-          affected_row_count: res.changes,
-          last_insert_rowid: null,
-        };
-      }
-
-      const results = [];
-      for (const item of body.requests) {
-        if (item.type === "close") {
-          results.push({ type: "ok", response: { type: "close" } });
-        } else if (item.type === "execute") {
-          results.push({
-            type: "ok",
-            response: {
-              type: "execute",
-              result: await execSql(
-                item.stmt.sql,
-                item.stmt.args,
-                item.stmt.want_rows,
-              ),
-            },
-          });
-        } else {
-          const stepResults = [];
-          for (const step of item.batch.steps) {
-            stepResults.push(
-              step.stmt.sql.trim().toUpperCase() === "ROLLBACK"
-                ? null
-                : await execSql(step.stmt.sql, step.stmt.args),
-            );
-          }
-          results.push({
-            type: "ok",
-            response: {
-              type: "batch",
-              result: {
-                step_results: stepResults,
-                step_errors: stepResults.map(() => null),
-              },
-            },
-          });
-        }
-      }
-
-      return Response.json({ baton: null, base_url: null, results });
+      return hrana.handleRequest(req);
     }) as typeof globalThis.fetch;
 
     const mainKey = await SigningKeyPair.generate("cache.turso-1");
@@ -435,35 +316,41 @@ describe("portable Firn server & database adapters", () => {
       const applied = await applyMigrations(libsql);
 
       expect(applied).toEqual(loadMigrations().map((m) => m.name));
-      expect(pipelineRequests).toBeGreaterThan(0);
-      expect(authHeaders.every((h) => h === "Bearer test-jwt")).toBeTruthy();
+      expect(hrana.getPipelineCalls()).toBeGreaterThan(0);
+      expect(
+        hrana.authHeaders.every((h) => h === "Bearer test-jwt"),
+      ).toBeTruthy();
 
       const bulkHashes = Array.from({ length: 505 }, (_, i) =>
         String(i).padStart(32, "0"),
       );
-      pipelineRequests = 0;
+      hrana.resetCounters();
 
       await expect(
         existingStoreHashes(libsql, MAIN_SCOPE, bulkHashes),
       ).resolves.toEqual(new Set());
-      expect(pipelineRequests).toBe(2);
+      // Exactly 2 requests (not 4) proves close is pipelined into each query instead of a second fetch
+      expect(hrana.getPipelineCalls()).toBe(2);
 
-      const tokenlessSqld = openLibsql(
-        "http://127.0.0.1:8080",
+      const subpathSqld = openLibsql(
+        "wss://sqld.example.com/db",
         undefined,
         hranaFetch,
       );
       try {
-        authHeaders.length = 0;
+        hrana.authHeaders.length = 0;
+        hrana.resetCounters();
 
         await expect(
-          tokenlessSqld.first<{ name: string }>(
+          subpathSqld.first<{ name: string }>(
             "SELECT name FROM _firn_migrations LIMIT 1",
           ),
         ).resolves.not.toBeNull();
-        expect(authHeaders).toEqual([null]);
+        expect(hrana.authHeaders).toEqual([null]);
+        expect(hrana.requestPaths).toEqual(["/db/v2/pipeline"]);
+        expect(hrana.getPipelineCalls()).toBe(1);
       } finally {
-        tokenlessSqld.close();
+        subpathSqld.close();
       }
 
       const webApp = createWebApp(

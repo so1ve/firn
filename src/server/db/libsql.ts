@@ -8,7 +8,7 @@ import type {
   SqlStatement,
 } from "../db.ts";
 
-export const LIBSQL_BIND_CHUNK = 500;
+const LIBSQL_BIND_CHUNK = 500;
 
 export interface ResolvedLibsqlEndpoint {
   url: string;
@@ -31,7 +31,7 @@ export function resolveLibsqlEndpoint(
   const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
   if (!schemeMatch) {
     throw new Error(
-      `invalid libSQL URL '${rawUrl}': expected a scheme (libsql://, https://, http://, wss://, or ws://)`,
+      "invalid LIBSQL_URL: expected a scheme (libsql://, https://, http://, wss://, or ws://)",
     );
   }
 
@@ -39,23 +39,43 @@ export function resolveLibsqlEndpoint(
   const httpScheme = LIBSQL_SCHEME_MAP.get(scheme);
   if (!httpScheme) {
     throw new Error(
-      `unsupported libSQL URL scheme '${schemeMatch[1]}://': expected libsql://, https://, http://, wss://, or ws://`,
+      `unsupported LIBSQL_URL scheme '${schemeMatch[1]}://': expected libsql://, https://, http://, wss://, or ws://`,
     );
   }
 
   // Map custom schemes before URL parsing because WHATWG URL ignores protocol mutations from non-special schemes
-  const afterScheme = trimmed.slice(schemeMatch[0].length);
-  const firstDelimiter = afterScheme.search(/[/?#]/);
-  const hasPathSlash =
-    firstDelimiter !== -1 && afterScheme[firstDelimiter] === "/";
-  const parsed = new URL(`${httpScheme}://${afterScheme}`);
+  let parsed: URL;
+  try {
+    parsed = new URL(`${httpScheme}://${trimmed.slice(schemeMatch[0].length)}`);
+  } catch {
+    throw new Error(
+      "invalid LIBSQL_URL: expected a valid libsql://, https://, http://, wss://, or ws:// URL",
+    );
+  }
 
-  const urlToken =
-    parsed.searchParams.get("authToken")?.trim() ||
-    parsed.searchParams.get("jwt")?.trim() ||
-    undefined;
-  parsed.searchParams.delete("authToken");
-  parsed.searchParams.delete("jwt");
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "invalid LIBSQL_URL: HTTP Basic credentials in URL are not supported; pass LIBSQL_AUTH_TOKEN instead",
+    );
+  }
+
+  let authTokenParam: string | undefined;
+  let jwtParam: string | undefined;
+  const tokenKeys: string[] = [];
+  for (const [key, value] of parsed.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (lower === "authtoken") {
+      authTokenParam ||= value.trim() || undefined;
+      tokenKeys.push(key);
+    } else if (lower === "jwt") {
+      jwtParam ||= value.trim() || undefined;
+      tokenKeys.push(key);
+    }
+  }
+  for (const key of tokenKeys) {
+    parsed.searchParams.delete(key);
+  }
+  const urlToken = authTokenParam ?? jwtParam;
 
   if (scheme === "libsql") {
     const tls = parsed.searchParams.get("tls");
@@ -67,13 +87,14 @@ export function resolveLibsqlEndpoint(
     parsed.searchParams.delete("tls");
   }
 
+  // Hrana resolves "v2/pipeline" relative to baseUrl; non-root paths need a trailing slash to preserve prefixes.
+  if (parsed.pathname !== "/" && !parsed.pathname.endsWith("/")) {
+    parsed.pathname += "/";
+  }
+
   const serialized = parsed.toString();
   const url =
-    parsed.pathname === "/" &&
-    !parsed.search &&
-    !parsed.hash &&
-    !hasPathSlash &&
-    serialized.endsWith("/")
+    parsed.pathname === "/" && !parsed.search && !parsed.hash
       ? serialized.slice(0, -1)
       : serialized;
 
@@ -82,9 +103,6 @@ export function resolveLibsqlEndpoint(
     authToken: authToken?.trim() || urlToken || undefined,
   };
 }
-
-export const normalizeLibsqlHttpUrl = (rawUrl: string): string =>
-  resolveLibsqlEndpoint(rawUrl).url;
 
 function rowToObject<T>(
   columnNames: readonly (string | undefined)[],
@@ -115,12 +133,14 @@ export function openLibsql(
   const client = openHttp(httpUrl, resolvedToken, fetchImpl);
   client.intMode = "number";
 
-  async function withStream<T>(
+  // Close synchronously (non-async finally) right after queueing the single request so Hrana
+  // pipelines [execute/batch, close] into one HTTP roundtrip instead of a detached second fetch.
+  function withStream<T>(
     fn: (stream: ReturnType<typeof client.openStream>) => Promise<T>,
   ): Promise<T> {
     const stream = client.openStream();
     try {
-      return await fn(stream);
+      return fn(stream);
     } finally {
       stream.closeGracefully();
     }

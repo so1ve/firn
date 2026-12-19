@@ -18,13 +18,14 @@
     "node": "^24.16.0 || >=26.3.0"
   },
   "scripts": {
+    "build": "cf build",
     "build:action": "tsdown",
-    "cf-typegen": "wrangler types",
+    "cf-typegen": "cf workers types",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test",
-    "db:migrate": "node scripts/deploy-worker.ts --migrate-only",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "deploy": "node scripts/deploy-worker.ts",
-    "dev": "wrangler dev",
+    "db:migrate": "cf d1 migrations apply",
+    "db:migrate:local": "cf d1 migrations apply 00000000-0000-4000-8000-000000000001 --local",
+    "deploy": "cf deploy",
+    "dev": "cf dev",
     "lint": "eslint . && prettier . --check",
     "lint:fix": "eslint . --fix && prettier . --write",
     "release": "bumpp",
@@ -40,16 +41,18 @@
     "hono": "^4.13.20"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.1.1",
     "@cloudflare/vitest-plugin": "latest",
     "@so1ve/eslint-config": "^4.7.0",
     "@so1ve/prettier-config": "^4.7.0",
     "@types/node": "^26.6.6",
     "bumpp": "^12.3.0",
+    "cf": "^1.1.0",
     "eslint": "^10.15.0",
     "prettier": "^3.10.1",
     "tsdown": "^0.23.7",
     "typescript": "^7.0.2",
-    "vitest": "latest",
-    "wrangler": "latest"
+    "vite": "^8.4.4",
+    "vitest": "latest"
   }
 }

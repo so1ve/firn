@@ -1,9 +1,9 @@
 node_modules/
-.wrangler/
+.cloudflare/
 .dev.vars
-wrangler.local.json
-wrangler.local.jsonc
-wrangler.local.toml
+.env
+.env.local
+.env.*.local
 wrangler.prod.jsonc
 .devenv/
 .direnv/

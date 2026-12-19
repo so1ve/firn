@@ -1,11 +1,14 @@
 .git
 .github
-.wrangler
+.cloudflare
 .devenv
 .direnv
 .dev.vars
 .dev.vars.*
+.env
+.env.*
 wrangler.prod.jsonc
+dist
 node_modules
 *.db
 *.db-*

@@ -1,4 +1,4 @@
-import { HttpServerError } from "@libsql/hrana-client";
+import { HttpServerError, ResponseError } from "@libsql/hrana-client";
 import type { Context } from "hono";
 import { Hono } from "hono";
 
@@ -47,11 +47,14 @@ export interface EdgeCache {
 }
 
 const DB_OVERLOADED_RE =
-  /D1 DB is overloaded|DB overloaded|Too many resources consumed|database is overloaded|SQLITE_BUSY|database is locked|Too Many Requests|HTTP status (?:429|503)/i;
+  /D1 DB is overloaded|DB overloaded|Too many resources consumed|database is overloaded|SQLITE_BUSY|database is locked/i;
 
 const matchesOverloadedError = (error: unknown): boolean =>
   (error instanceof HttpServerError &&
     (error.status === 429 || error.status === 503)) ||
+  (error instanceof ResponseError &&
+    typeof error.code === "string" &&
+    /^SQLITE_BUSY(?:$|_)/i.test(error.code)) ||
   DB_OVERLOADED_RE.test(errorMessage(error));
 
 export const isDatabaseOverloadedError = (error: unknown): boolean =>

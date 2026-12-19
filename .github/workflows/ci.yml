@@ -22,7 +22,7 @@ jobs:
       - run: pnpm run build:action
       - run: git diff --exit-code action/dist
       - run: pnpm run check
-      - run: pnpm exec wrangler deploy --dry-run
+      - run: pnpm exec cf deploy --dry-run
 
   nix:
     name: Nix

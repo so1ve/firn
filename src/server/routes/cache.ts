@@ -47,7 +47,7 @@ function scheduleAccessTouch(
 ): void {
   const now = unixNow();
   const { touchThrottleSeconds } = c.get("config").cache;
-  if (now - lastAccessedAt < touchThrottleSeconds) {
+  if (now <= lastAccessedAt || now - lastAccessedAt < touchThrottleSeconds) {
     return;
   }
   c.get("waitUntil")(
@@ -104,6 +104,10 @@ async function serveNarInfo(
 
   scheduleAccessTouch(c, stored.id, stored.lastAccessedAt);
 
+  const maxAge =
+    scope === MAIN_SCOPE
+      ? c.get("config").cache.mainNarinfoMaxAge
+      : PR_NARINFO_MAX_AGE;
   const response = textResponse(
     renderNarInfo({
       ...stored,
@@ -111,11 +115,9 @@ async function serveNarInfo(
       sig: stored.signature,
     }),
     "text/x-nix-narinfo",
-    scope === MAIN_SCOPE
-      ? c.get("config").cache.mainNarinfoMaxAge
-      : PR_NARINFO_MAX_AGE,
+    maxAge,
   );
-  if (edgeCache && cacheKey) {
+  if (edgeCache && cacheKey && maxAge > 0) {
     c.get("waitUntil")(
       edgeCache.put(cacheKey, response.clone()).catch((error: unknown) => {
         log.warn("failed to populate edge cache", {

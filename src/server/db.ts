@@ -232,7 +232,7 @@ export async function commitEntries(
                OR deriver IS NOT excluded.deriver
                OR references_json != excluded.references_json
                OR signature != excluded.signature
-               OR last_accessed_at <= excluded.last_accessed_at - ?14`,
+               OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?14)`,
       params: [
         r.scope,
         r.storeHash,

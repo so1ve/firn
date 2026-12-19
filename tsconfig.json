@@ -13,12 +13,13 @@
     "skipLibCheck": true
   },
   "include": [
+    ".cloudflare/types",
     "action/**/*.ts",
-    "scripts/**/*.ts",
+    "cloudflare.config.ts",
     "src/**/*.ts",
     "tsdown.config.ts",
+    "vite.config.ts",
     "vitest.config.ts",
-    "vitest.node.config.ts",
-    "worker-configuration.d.ts"
+    "vitest.node.config.ts"
   ]
 }
