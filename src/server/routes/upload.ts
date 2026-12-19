@@ -300,7 +300,11 @@ export async function handleUploadCommit(
       validateAndSign(oci, repo, pullToken, config, auth, entry, now),
     ),
   );
-  const committed = await commitEntries(c.get("db"), records);
+  const committed = await commitEntries(
+    c.get("db"),
+    records,
+    config.cache.touchThrottleSeconds,
+  );
 
   log.info("committed cache entries", {
     owner: auth.owner.name,

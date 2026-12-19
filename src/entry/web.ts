@@ -44,7 +44,7 @@ export function createWebApp(
         const libsqlUrl = env.LIBSQL_URL?.trim();
         if (!libsqlUrl) {
           throw new Error(
-            "LIBSQL_URL is required for the Web/serverless entry (e.g. libsql://<db>.turso.io)",
+            "LIBSQL_URL is required for the Web/serverless entry (e.g. libsql://<db>.turso.io or http://127.0.0.1:8080)",
           );
         }
         const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });

@@ -7,10 +7,14 @@ import { parseArgs } from "node:util";
 import type { Unstable_RawConfig as RawConfig } from "wrangler";
 import { experimental_readRawConfig } from "wrangler";
 
+import { runDatabaseMigrations } from "../src/entry/node.ts";
+
 const DEPLOY_ENV_KEYS = [
   "FIRN_WORKER_NAME",
   "FIRN_D1_DATABASE_NAME",
   "FIRN_D1_DATABASE_ID",
+  "FIRN_LIBSQL_URL",
+  "LIBSQL_URL",
   "FIRN_CUSTOM_DOMAIN",
   "FIRN_PUBLIC_BASE_URL",
   "FIRN_OWNERS_JSON",
@@ -19,6 +23,8 @@ const DEPLOY_ENV_KEYS = [
   "FIRN_GC_MAIN_LRU_DAYS",
   "FIRN_GC_MAX_SUBREQUESTS",
   "FIRN_GC_CRON",
+  "FIRN_TOUCH_THROTTLE_SECONDS",
+  "FIRN_MAIN_NARINFO_MAX_AGE",
 ] as const;
 
 export type DeployEnvOverrides = Partial<
@@ -40,7 +46,38 @@ const PASSTHROUGH_VARS: readonly (readonly [
   ["FIRN_GC_PR_TTL_DAYS", "GC_PR_TTL_DAYS"],
   ["FIRN_GC_MAIN_LRU_DAYS", "GC_MAIN_LRU_DAYS"],
   ["FIRN_GC_MAX_SUBREQUESTS", "GC_MAX_SUBREQUESTS"],
+  ["FIRN_TOUCH_THROTTLE_SECONDS", "TOUCH_THROTTLE_SECONDS"],
+  ["FIRN_MAIN_NARINFO_MAX_AGE", "MAIN_NARINFO_MAX_AGE"],
 ];
+
+function validatePlaintextLibsqlUrl(rawUrl: string): void {
+  const normalized = rawUrl
+    .replace(/^libsql:\/\//i, "https://")
+    .replace(/^ws(s?):\/\//i, "http$1://");
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    throw new Error(
+      "Invalid FIRN_LIBSQL_URL; expected a valid libsql://, https://, http://, wss://, or ws:// URL",
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Unsupported FIRN_LIBSQL_URL scheme "${parsed.protocol}"; expected libsql://, https://, http://, wss://, or ws://`,
+    );
+  }
+  const hasQueryToken = [...parsed.searchParams.keys()].some((key) => {
+    const lower = key.toLowerCase();
+
+    return lower === "authtoken" || lower === "jwt";
+  });
+  if (parsed.username || parsed.password || hasQueryToken) {
+    throw new Error(
+      "FIRN_LIBSQL_URL must not embed credentials; pass tokens via LIBSQL_AUTH_TOKEN or secret LIBSQL_URL instead of plaintext Wrangler vars",
+    );
+  }
+}
 
 const normalizeDomain = (raw: string): string =>
   raw
@@ -69,31 +106,56 @@ export function mergeWranglerConfig(
     result.name = workerName;
   }
 
+  const firnLibsqlUrl = env.FIRN_LIBSQL_URL?.trim();
+  const secretLibsqlUrl = env.LIBSQL_URL?.trim();
+  const overrideLibsqlUrl =
+    typeof override?.vars?.LIBSQL_URL === "string"
+      ? override.vars.LIBSQL_URL.trim()
+      : "";
+  if (firnLibsqlUrl) {
+    validatePlaintextLibsqlUrl(firnLibsqlUrl);
+    result.vars = { ...result.vars, LIBSQL_URL: firnLibsqlUrl };
+  }
+
   const dbName = env.FIRN_D1_DATABASE_NAME?.trim();
   const dbId = env.FIRN_D1_DATABASE_ID?.trim();
-  const d1Overrides = [
-    ...(override?.d1_databases ?? []),
-    ...(dbName || dbId
-      ? [
-          {
-            binding: "DB",
-            ...(dbName ? { database_name: dbName } : {}),
-            ...(dbId ? { database_id: dbId } : {}),
-          },
-        ]
-      : []),
-  ];
-  if (base.d1_databases || d1Overrides.length > 0) {
-    const merged = (base.d1_databases ?? []).map((db) => ({ ...db }));
-    for (const item of d1Overrides) {
-      const idx = merged.findIndex((db) => db.binding === item.binding);
-      if (idx === -1) {
-        merged.push({ ...item });
-      } else {
-        merged[idx] = { ...merged[idx], ...item };
+  const hasOverrideD1 = Boolean(override?.d1_databases?.length);
+  const clearedOverrideD1 = override?.d1_databases?.length === 0;
+  const hasLibsql = Boolean(
+    firnLibsqlUrl || secretLibsqlUrl || overrideLibsqlUrl,
+  );
+
+  if (
+    !dbName &&
+    !dbId &&
+    (clearedOverrideD1 || (hasLibsql && !hasOverrideD1))
+  ) {
+    delete result.d1_databases;
+  } else {
+    const d1Overrides = [
+      ...(override?.d1_databases ?? []),
+      ...(dbName || dbId
+        ? [
+            {
+              binding: "DB",
+              ...(dbName ? { database_name: dbName } : {}),
+              ...(dbId ? { database_id: dbId } : {}),
+            },
+          ]
+        : []),
+    ];
+    if (base.d1_databases || d1Overrides.length > 0) {
+      const merged = (base.d1_databases ?? []).map((db) => ({ ...db }));
+      for (const item of d1Overrides) {
+        const idx = merged.findIndex((db) => db.binding === item.binding);
+        if (idx === -1) {
+          merged.push({ ...item });
+        } else {
+          merged[idx] = { ...merged[idx], ...item };
+        }
       }
+      result.d1_databases = merged;
     }
-    result.d1_databases = merged;
   }
 
   const domains = (env.FIRN_CUSTOM_DOMAIN ?? "")
@@ -173,7 +235,7 @@ function runCommand(cmd: string, args: string[], cwd: string): void {
   }
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const rootDir = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
@@ -214,17 +276,19 @@ function main(): void {
   }
 
   let configPath = path.join(rootDir, "wrangler.jsonc");
+  let merged: RawConfig | null = null;
   if (overridePath || hasEnv) {
     const base = experimental_readRawConfig({ config: configPath }).rawConfig;
     const override = overridePath
       ? experimental_readRawConfig({ config: overridePath }).rawConfig
       : null;
+    merged = mergeWranglerConfig(base, override, envOverrides);
     const outDir = path.join(rootDir, ".wrangler");
     fs.mkdirSync(outDir, { recursive: true });
     configPath = path.join(outDir, "deploy.json");
     fs.writeFileSync(
       configPath,
-      `${JSON.stringify(rebaseWranglerPaths(mergeWranglerConfig(base, override, envOverrides), rootDir, outDir), null, 2)}\n`,
+      `${JSON.stringify(rebaseWranglerPaths(merged, rootDir, outDir), null, 2)}\n`,
     );
     const sources = [
       "wrangler.jsonc",
@@ -241,22 +305,51 @@ function main(): void {
   }
 
   const relConfig = path.relative(rootDir, configPath);
+  const hasD1Binding = !merged || Boolean(merged.d1_databases?.length);
+  const libsqlUrl =
+    envOverrides.LIBSQL_URL?.trim() ||
+    envOverrides.FIRN_LIBSQL_URL?.trim() ||
+    (typeof merged?.vars?.LIBSQL_URL === "string"
+      ? merged.vars.LIBSQL_URL.trim()
+      : "");
+
   if (!values["dry-run"] && !values["skip-migrate"]) {
-    runCommand(
-      "pnpm",
-      [
-        "exec",
-        "wrangler",
-        "d1",
-        "migrations",
-        "apply",
-        "DB",
-        "--remote",
-        "-c",
-        relConfig,
-      ],
-      rootDir,
-    );
+    if (libsqlUrl) {
+      const { applied, storage } = await runDatabaseMigrations({
+        libsqlUrl,
+        libsqlAuthToken:
+          process.env.LIBSQL_AUTH_TOKEN?.trim() ||
+          process.env.FIRN_LIBSQL_AUTH_TOKEN?.trim() ||
+          undefined,
+      });
+      if (applied.length === 0) {
+        console.log(`Database (${storage}) is already up to date.`);
+      } else {
+        console.log(
+          `Applied ${applied.length} migration(s) to ${storage}: ${applied.join(", ")}`,
+        );
+      }
+    } else if (hasD1Binding) {
+      runCommand(
+        "pnpm",
+        [
+          "exec",
+          "wrangler",
+          "d1",
+          "migrations",
+          "apply",
+          "DB",
+          "--remote",
+          "-c",
+          relConfig,
+        ],
+        rootDir,
+      );
+    } else {
+      console.log(
+        "Skipping D1 migrations: no D1 binding is configured (apply remote libSQL migrations with `firn migrate` if needed).",
+      );
+    }
   }
   if (!values["migrate-only"]) {
     runCommand(
@@ -278,5 +371,5 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  main();
+  await main();
 }

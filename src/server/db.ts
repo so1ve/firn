@@ -25,6 +25,7 @@ export interface SqlRunResult {
 }
 
 export interface SqlDatabase {
+  readonly maxBindParams?: number;
   first: <T>(sql: string, params?: readonly SqlParam[]) => Promise<T | null>;
   all: <T>(sql: string, params?: readonly SqlParam[]) => Promise<T[]>;
   run: (sql: string, params?: readonly SqlParam[]) => Promise<SqlRunResult>;
@@ -125,6 +126,9 @@ export interface GcScheduleState {
   lastOrphanSweepAt: number;
 }
 
+const bindChunk = (db: SqlDatabase): number =>
+  db.maxBindParams ?? SQL_BIND_CHUNK;
+
 function chunks<T>(items: readonly T[], size = SQL_BIND_CHUNK): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -144,7 +148,7 @@ export async function existingStoreHashes(
 ): Promise<Set<string>> {
   const present = new Set<string>();
   const isMain = scope === MAIN_SCOPE;
-  for (const chunk of chunks(hashes)) {
+  for (const chunk of chunks(hashes, bindChunk(db))) {
     const rows = await db.all<{ store_hash: string }>(
       isMain
         ? `SELECT store_hash FROM store_paths
@@ -164,6 +168,7 @@ export async function existingStoreHashes(
 export async function commitEntries(
   db: SqlDatabase,
   records: readonly CommitRecord[],
+  touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
 ): Promise<number> {
   if (records.length === 0) {
     return 0;
@@ -242,7 +247,7 @@ export async function commitEntries(
         JSON.stringify(r.references),
         r.signature,
         r.now,
-        TOUCH_THROTTLE_SECONDS,
+        touchThrottleSeconds,
       ],
     });
 
@@ -331,11 +336,12 @@ export async function touchAccessedThrottled(
   db: SqlDatabase,
   id: number,
   now: number,
+  touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
 ): Promise<void> {
   await db.run(
     `UPDATE store_paths SET last_accessed_at = ?1
      WHERE id = ?2 AND last_accessed_at < ?3`,
-    [now, id, now - TOUCH_THROTTLE_SECONDS],
+    [now, id, now - touchThrottleSeconds],
   );
 }
 
@@ -437,7 +443,10 @@ export async function evictStaleMainPaths(
   const activePrScopes = await db.all<{ scope: string }>(
     `SELECT ${PR_SCOPE_EXPR} AS scope FROM pr_scopes`,
   );
-  for (const scopeChunk of chunks(activePrScopes.map((row) => row.scope))) {
+  for (const scopeChunk of chunks(
+    activePrScopes.map((row) => row.scope),
+    bindChunk(db),
+  )) {
     const prRows = await db.all<{ references_json: string }>(
       `SELECT references_json FROM store_paths WHERE scope IN (${placeholders(scopeChunk.length)})`,
       scopeChunk,
@@ -501,13 +510,15 @@ export async function evictStaleMainPaths(
     return victimIds.length;
   }
 
-  const deleteStatements: SqlStatement[] = chunks(victimIds).map((chunk) => ({
-    sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)}) AND last_accessed_at < ?${chunk.length + 1} RETURNING 1`,
-    params: [...chunk, cutoffTs],
-  }));
+  const deleteStatements: SqlStatement[] = chunks(victimIds, bindChunk(db)).map(
+    (chunk) => ({
+      sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)}) AND last_accessed_at < ?${chunk.length + 1} RETURNING 1`,
+      params: [...chunk, cutoffTs],
+    }),
+  );
   const refreshStatements: SqlStatement[] = [];
   for (const [ts, ids] of refreshedByTs) {
-    for (const chunk of chunks(ids)) {
+    for (const chunk of chunks(ids, bindChunk(db))) {
       refreshStatements.push({
         sql: `UPDATE store_paths SET last_accessed_at = ?1 WHERE id IN (${placeholders(chunk.length, 2)}) AND last_accessed_at < ?1`,
         params: [ts, ...chunk],
@@ -572,7 +583,7 @@ export async function existingManifestDigests(
   digests: readonly string[],
 ): Promise<Set<string>> {
   const present = new Set<string>();
-  for (const chunk of chunks(digests)) {
+  for (const chunk of chunks(digests, bindChunk(db))) {
     const rows = await db.all<{ manifest_digest: string }>(
       `SELECT manifest_digest FROM blobs
        WHERE owner_id = ?1 AND ghcr_package = ?2
@@ -671,14 +682,16 @@ export async function deleteBlobsIfUnreferenced(
     return 0;
   }
 
-  const statements: SqlStatement[] = chunks(blobIds).map((chunk) => ({
-    sql: `DELETE FROM blobs
-          WHERE id IN (${placeholders(chunk.length)})
-            AND ref_count = 0
-            AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = blobs.id)
-          RETURNING 1`,
-    params: chunk,
-  }));
+  const statements: SqlStatement[] = chunks(blobIds, bindChunk(db)).map(
+    (chunk) => ({
+      sql: `DELETE FROM blobs
+            WHERE id IN (${placeholders(chunk.length)})
+              AND ref_count = 0
+              AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = blobs.id)
+            RETURNING 1`,
+      params: chunk,
+    }),
+  );
 
   let deleted = 0;
   for (const batch of chunks(statements)) {

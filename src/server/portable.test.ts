@@ -20,7 +20,11 @@ import { SigningKeyPair, unixNow } from "../shared/nix-format.ts";
 import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
-import { normalizeLibsqlHttpUrl, openLibsql } from "./db/libsql.ts";
+import {
+  normalizeLibsqlHttpUrl,
+  openLibsql,
+  resolveLibsqlEndpoint,
+} from "./db/libsql.ts";
 import {
   applyMigrations,
   loadMigrations,
@@ -36,6 +40,7 @@ import {
   deleteStorePaths,
   evictExpiredPrScopes,
   evictStaleMainPaths,
+  existingStoreHashes,
   getBlobForDownload,
   getNarInfo,
   listStorePaths,
@@ -196,16 +201,88 @@ describe("portable Firn server & database adapters", () => {
     }
   });
 
-  it("normalizes libsql URLs and executes queries + batches over Hrana HTTP", async () => {
+  it("resolves libsql endpoints, query tokens, TLS flags, and rejects invalid schemes", () => {
     expect(normalizeLibsqlHttpUrl("libsql://firn-org.turso.io")).toBe(
       "https://firn-org.turso.io",
     );
     expect(normalizeLibsqlHttpUrl("http://127.0.0.1:8080")).toBe(
       "http://127.0.0.1:8080",
     );
+    expect(resolveLibsqlEndpoint("libsql://firn-org.turso.io")).toEqual({
+      url: "https://firn-org.turso.io",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("libsql://host:8080?tls=0")).toEqual({
+      url: "http://host:8080",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("libsql://host:8080?tls=false")).toEqual({
+      url: "http://host:8080",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("libsql://host:8080?tls=1")).toEqual({
+      url: "https://host:8080",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("ws://127.0.0.1:8080")).toEqual({
+      url: "http://127.0.0.1:8080",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("wss://sqld.example.com/db")).toEqual({
+      url: "https://sqld.example.com/db",
+      authToken: undefined,
+    });
+    expect(
+      resolveLibsqlEndpoint("libsql://host:8080?tls=0&authToken=url-token"),
+    ).toEqual({
+      url: "http://host:8080",
+      authToken: "url-token",
+    });
+    expect(
+      resolveLibsqlEndpoint("https://sqld.example.com/ns?jwt=url-jwt&mode=ro"),
+    ).toEqual({
+      url: "https://sqld.example.com/ns?mode=ro",
+      authToken: "url-jwt",
+    });
+    expect(
+      resolveLibsqlEndpoint(
+        "libsql://firn-org.turso.io?authToken=url-token",
+        "explicit-token",
+      ),
+    ).toEqual({
+      url: "https://firn-org.turso.io",
+      authToken: "explicit-token",
+    });
+    expect(
+      resolveLibsqlEndpoint(
+        "libsql://firn-org.turso.io?authToken=url-token",
+        "  ",
+      ),
+    ).toEqual({
+      url: "https://firn-org.turso.io",
+      authToken: "url-token",
+    });
+    expect(resolveLibsqlEndpoint("http://127.0.0.1:8080")).toEqual({
+      url: "http://127.0.0.1:8080",
+      authToken: undefined,
+    });
 
+    expect(() => resolveLibsqlEndpoint("ftp://firn-org.turso.io")).toThrow(
+      /unsupported libSQL URL scheme/,
+    );
+    expect(() => resolveLibsqlEndpoint("firn-org.turso.io")).toThrow(
+      /expected a scheme/,
+    );
+    expect(() => normalizeLibsqlHttpUrl("ftp://firn-org.turso.io")).toThrow();
+    expect(() =>
+      resolveLibsqlEndpoint("libsql://host:8080?tls=invalid"),
+    ).toThrow(/unsupported libsql tls parameter/);
+  });
+
+  it("executes queries + batches over Hrana HTTP with optional auth tokens", async () => {
     const backing = openNodeSqlite(":memory:");
     let pipelineRequests = 0;
+    const authHeaders: (string | null)[] = [];
 
     const hranaFetch = (async (
       input: RequestInfo | URL,
@@ -216,6 +293,7 @@ describe("portable Firn server & database adapters", () => {
         return new Response("not found", { status: 404 });
       }
       pipelineRequests += 1;
+      authHeaders.push(req.headers.get("authorization"));
 
       const body = await req.json<{
         requests: (
@@ -358,6 +436,35 @@ describe("portable Firn server & database adapters", () => {
 
       expect(applied).toEqual(loadMigrations().map((m) => m.name));
       expect(pipelineRequests).toBeGreaterThan(0);
+      expect(authHeaders.every((h) => h === "Bearer test-jwt")).toBeTruthy();
+
+      const bulkHashes = Array.from({ length: 505 }, (_, i) =>
+        String(i).padStart(32, "0"),
+      );
+      pipelineRequests = 0;
+
+      await expect(
+        existingStoreHashes(libsql, MAIN_SCOPE, bulkHashes),
+      ).resolves.toEqual(new Set());
+      expect(pipelineRequests).toBe(2);
+
+      const tokenlessSqld = openLibsql(
+        "http://127.0.0.1:8080",
+        undefined,
+        hranaFetch,
+      );
+      try {
+        authHeaders.length = 0;
+
+        await expect(
+          tokenlessSqld.first<{ name: string }>(
+            "SELECT name FROM _firn_migrations LIMIT 1",
+          ),
+        ).resolves.not.toBeNull();
+        expect(authHeaders).toEqual([null]);
+      } finally {
+        tokenlessSqld.close();
+      }
 
       const webApp = createWebApp(
         {
@@ -474,6 +581,8 @@ describe("portable Firn server & database adapters", () => {
         versionOut,
         helpOut,
         pushHelpOut,
+        serveHelpOut,
+        migrateHelpOut,
         prHelpOut,
         zshComp,
         compInstallDryRun,
@@ -483,6 +592,8 @@ describe("portable Firn server & database adapters", () => {
         execFileAsync(process.execPath, [CLI_ENTRY, "--version"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "--help"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "push", "--help"]),
+        execFileAsync(process.execPath, [CLI_ENTRY, "serve", "--help"]),
+        execFileAsync(process.execPath, [CLI_ENTRY, "migrate", "--help"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "pr"]),
         execFileAsync(process.execPath, [CLI_ENTRY, "completions", "zsh"]),
         execFileAsync(process.execPath, [
@@ -510,6 +621,9 @@ describe("portable Firn server & database adapters", () => {
       expect(helpOut.stdout).toContain("SERVER");
       expect(helpOut.stdout).toContain("FIRN_SERVER");
       expect(pushHelpOut.stdout).toContain("--exclude-fods");
+      expect(serveHelpOut.stdout).toContain("--libsql-auth-token");
+      expect(serveHelpOut.stdout).toContain("LIBSQL_AUTH_TOKEN");
+      expect(migrateHelpOut.stdout).toContain("--libsql-auth-token");
       expect(prHelpOut.stdout).toContain("ls");
       expect(prHelpOut.stdout).toContain("rm");
       expect(zshComp.stdout).toContain("#compdef firn");

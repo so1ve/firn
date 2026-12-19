@@ -19,3 +19,7 @@ PR_SIGNING_KEY="cache.example.com-pr-1:..."
 
 # Optional: Bearer token for remote CLI admin commands (`firn status`, `firn ls`, `firn pr`, `firn gc`)
 # ADMIN_TOKEN=""
+
+# Optional: libSQL / Hrana HTTP endpoint and auth token (Turso, self-hosted `sqld` / `libsql-server`, etc) replacing the D1 `DB` binding on Cloudflare Workers
+# LIBSQL_URL="libsql://your-db-org.turso.io"
+# LIBSQL_AUTH_TOKEN=""

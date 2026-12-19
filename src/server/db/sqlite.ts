@@ -16,6 +16,8 @@ export interface Migration {
   statements: readonly string[];
 }
 
+export const SQLITE_BIND_CHUNK = 500;
+
 export const DEFAULT_MIGRATIONS_DIR = path.resolve(
   import.meta.dirname,
   "../../../migrations",
@@ -156,6 +158,7 @@ export function openNodeSqlite(dbPath: string): CloseableSqlDatabase {
   }
 
   return {
+    maxBindParams: SQLITE_BIND_CHUNK,
     first: async <T>(sql: string, params: readonly SqlParam[] = []) =>
       (db.prepare(sql).get(...params) as T | undefined) ?? null,
 

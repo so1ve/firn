@@ -1,3 +1,4 @@
+import { HttpServerError } from "@libsql/hrana-client";
 import type { Context } from "hono";
 import { Hono } from "hono";
 
@@ -46,13 +47,18 @@ export interface EdgeCache {
 }
 
 const DB_OVERLOADED_RE =
-  /D1 DB is overloaded|DB overloaded|Too many resources consumed|database is overloaded/i;
+  /D1 DB is overloaded|DB overloaded|Too many resources consumed|database is overloaded|SQLITE_BUSY|database is locked|Too Many Requests|HTTP status (?:429|503)/i;
+
+const matchesOverloadedError = (error: unknown): boolean =>
+  (error instanceof HttpServerError &&
+    (error.status === 429 || error.status === 503)) ||
+  DB_OVERLOADED_RE.test(errorMessage(error));
 
 export const isDatabaseOverloadedError = (error: unknown): boolean =>
-  DB_OVERLOADED_RE.test(errorMessage(error)) ||
+  matchesOverloadedError(error) ||
   (error instanceof Error &&
     error.cause !== undefined &&
-    DB_OVERLOADED_RE.test(errorMessage(error.cause)));
+    matchesOverloadedError(error.cause));
 
 export interface AppContext {
   db: SqlDatabase;

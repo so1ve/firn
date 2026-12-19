@@ -8,11 +8,83 @@ import type {
   SqlStatement,
 } from "../db.ts";
 
+export const LIBSQL_BIND_CHUNK = 500;
+
+export interface ResolvedLibsqlEndpoint {
+  url: string;
+  authToken: string | undefined;
+}
+
+const LIBSQL_SCHEME_MAP = new Map<string, "http" | "https">([
+  ["http", "http"],
+  ["https", "https"],
+  ["libsql", "https"],
+  ["ws", "http"],
+  ["wss", "https"],
+]);
+
+export function resolveLibsqlEndpoint(
+  rawUrl: string,
+  authToken?: string,
+): ResolvedLibsqlEndpoint {
+  const trimmed = rawUrl.trim();
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  if (!schemeMatch) {
+    throw new Error(
+      `invalid libSQL URL '${rawUrl}': expected a scheme (libsql://, https://, http://, wss://, or ws://)`,
+    );
+  }
+
+  const scheme = schemeMatch[1].toLowerCase();
+  const httpScheme = LIBSQL_SCHEME_MAP.get(scheme);
+  if (!httpScheme) {
+    throw new Error(
+      `unsupported libSQL URL scheme '${schemeMatch[1]}://': expected libsql://, https://, http://, wss://, or ws://`,
+    );
+  }
+
+  // Map custom schemes before URL parsing because WHATWG URL ignores protocol mutations from non-special schemes
+  const afterScheme = trimmed.slice(schemeMatch[0].length);
+  const firstDelimiter = afterScheme.search(/[/?#]/);
+  const hasPathSlash =
+    firstDelimiter !== -1 && afterScheme[firstDelimiter] === "/";
+  const parsed = new URL(`${httpScheme}://${afterScheme}`);
+
+  const urlToken =
+    parsed.searchParams.get("authToken")?.trim() ||
+    parsed.searchParams.get("jwt")?.trim() ||
+    undefined;
+  parsed.searchParams.delete("authToken");
+  parsed.searchParams.delete("jwt");
+
+  if (scheme === "libsql") {
+    const tls = parsed.searchParams.get("tls");
+    if (tls === "0" || tls === "false") {
+      parsed.protocol = "http:";
+    } else if (tls !== null && tls !== "1" && tls !== "true") {
+      throw new Error(`unsupported libsql tls parameter '${tls}'`);
+    }
+    parsed.searchParams.delete("tls");
+  }
+
+  const serialized = parsed.toString();
+  const url =
+    parsed.pathname === "/" &&
+    !parsed.search &&
+    !parsed.hash &&
+    !hasPathSlash &&
+    serialized.endsWith("/")
+      ? serialized.slice(0, -1)
+      : serialized;
+
+  return {
+    url,
+    authToken: authToken?.trim() || urlToken || undefined,
+  };
+}
+
 export const normalizeLibsqlHttpUrl = (rawUrl: string): string =>
-  rawUrl
-    .trim()
-    .replace(/^libsql:\/\//, "https://")
-    .replace(/^ws(s?):\/\//, "http$1://");
+  resolveLibsqlEndpoint(rawUrl).url;
 
 function rowToObject<T>(
   columnNames: readonly (string | undefined)[],
@@ -33,11 +105,14 @@ export function openLibsql(
   authToken?: string,
   customFetch?: typeof globalThis.fetch,
 ): CloseableSqlDatabase {
-  const client = openHttp(
-    normalizeLibsqlHttpUrl(url),
-    authToken || undefined,
-    customFetch,
+  const { url: httpUrl, authToken: resolvedToken } = resolveLibsqlEndpoint(
+    url,
+    authToken,
   );
+  // Wrap globalThis.fetch so Hrana's detached call preserves Workers binding and honors stubbed globals
+  const fetchImpl: typeof globalThis.fetch =
+    customFetch ?? ((input, init) => globalThis.fetch(input, init));
+  const client = openHttp(httpUrl, resolvedToken, fetchImpl);
   client.intMode = "number";
 
   async function withStream<T>(
@@ -52,6 +127,7 @@ export function openLibsql(
   }
 
   return {
+    maxBindParams: LIBSQL_BIND_CHUNK,
     first: <T>(sql: string, params: readonly SqlParam[] = []) =>
       withStream(async (stream) => {
         const result = await stream.queryRow([sql, [...params]]);

@@ -15,7 +15,6 @@ import type { AppBindings } from "../app.ts";
 import { isDatabaseOverloadedError, parsePrParams } from "../app.ts";
 import { ghcrRepository } from "../config.ts";
 import {
-  TOUCH_THROTTLE_SECONDS,
   getBlobForDownload,
   getNarInfo,
   touchAccessedThrottled,
@@ -24,7 +23,6 @@ import { acquirePullToken } from "../github.ts";
 import { log } from "../log.ts";
 
 const CACHE_INFO_MAX_AGE = 3600;
-const MAIN_NARINFO_MAX_AGE = 3600;
 const PR_NARINFO_MAX_AGE = 300;
 
 const textResponse = (body: string, contentType: string, maxAge: number) =>
@@ -48,20 +46,24 @@ function scheduleAccessTouch(
   lastAccessedAt: number,
 ): void {
   const now = unixNow();
-  if (now - lastAccessedAt < TOUCH_THROTTLE_SECONDS) {
+  const { touchThrottleSeconds } = c.get("config").cache;
+  if (now - lastAccessedAt < touchThrottleSeconds) {
     return;
   }
   c.get("waitUntil")(
-    touchAccessedThrottled(c.get("db"), storePathId, now).catch(
-      (error: unknown) => {
-        if (!isDatabaseOverloadedError(error)) {
-          log.warn("failed to update last_accessed_at", {
-            id: storePathId,
-            error: errorMessage(error),
-          });
-        }
-      },
-    ),
+    touchAccessedThrottled(
+      c.get("db"),
+      storePathId,
+      now,
+      touchThrottleSeconds,
+    ).catch((error: unknown) => {
+      if (!isDatabaseOverloadedError(error)) {
+        log.warn("failed to update last_accessed_at", {
+          id: storePathId,
+          error: errorMessage(error),
+        });
+      }
+    }),
   );
 }
 
@@ -109,7 +111,9 @@ async function serveNarInfo(
       sig: stored.signature,
     }),
     "text/x-nix-narinfo",
-    scope === MAIN_SCOPE ? MAIN_NARINFO_MAX_AGE : PR_NARINFO_MAX_AGE,
+    scope === MAIN_SCOPE
+      ? c.get("config").cache.mainNarinfoMaxAge
+      : PR_NARINFO_MAX_AGE,
   );
   if (edgeCache && cacheKey) {
     c.get("waitUntil")(

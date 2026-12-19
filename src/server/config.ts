@@ -1,5 +1,8 @@
 import { stripTrailingSlash } from "../shared/format.ts";
 import { SigningKeyPair } from "../shared/nix-format.ts";
+import { TOUCH_THROTTLE_SECONDS } from "./db.ts";
+
+export const DEFAULT_MAIN_NARINFO_MAX_AGE = 3600;
 
 export type OwnerType = "user" | "org";
 
@@ -48,6 +51,10 @@ export interface LoadedConfig {
     mainLruDays: number;
     maxSubrequests: number;
   };
+  cache: {
+    mainNarinfoMaxAge: number;
+    touchThrottleSeconds: number;
+  };
   adminToken: string | null;
   ownersByName: Map<string, LoadedOwner>;
   ownersByGithubId: Map<number, LoadedOwner>;
@@ -59,6 +66,8 @@ const CONFIG_ENV_KEYS = [
   "GC_PR_TTL_DAYS",
   "GC_MAIN_LRU_DAYS",
   "GC_MAX_SUBREQUESTS",
+  "TOUCH_THROTTLE_SECONDS",
+  "MAIN_NARINFO_MAX_AGE",
   "GITHUB_APP_ID",
   "MAIN_SIGNING_KEY",
   "PR_SIGNING_KEY",
@@ -84,19 +93,22 @@ const OWNER_NAME_RE = /^[\w-]+$/;
 const GHCR_PACKAGE_RE =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/;
 
-function parsePositiveInt(raw: string): number {
-  const value = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error(`expected positive integer, got '${raw}'`);
+function parseIntAtLeast(raw: string, min: number, label: string): number {
+  const trimmed = raw.trim();
+  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < min) {
+    throw new Error(`expected ${label}, got '${raw}'`);
   }
 
   return value;
 }
 
-const parseOptionalPositiveInt = (
+const parseOptionalInt = (
   raw: string | undefined,
   fallback: number,
-): number => (raw?.trim() ? parsePositiveInt(raw) : fallback);
+  min: number,
+  label: string,
+): number => (raw?.trim() ? parseIntAtLeast(raw, min, label) : fallback);
 
 function parseRepoPackages(
   ownerName: string,
@@ -269,16 +281,40 @@ async function buildConfig(
     prKey,
     githubApp:
       appIdRaw && privateKeyPem
-        ? { appId: parsePositiveInt(appIdRaw), privateKeyPem }
+        ? {
+            appId: parseIntAtLeast(appIdRaw, 1, "positive integer"),
+            privateKeyPem,
+          }
         : null,
     githubPackagesToken: env.GITHUB_PACKAGES_TOKEN?.trim() || null,
     webhookSecret: env.GITHUB_WEBHOOK_SECRET?.trim() || null,
     gc: {
-      prTtlDays: parseOptionalPositiveInt(env.GC_PR_TTL_DAYS, 3),
-      mainLruDays: parseOptionalPositiveInt(env.GC_MAIN_LRU_DAYS, 15),
-      maxSubrequests: parseOptionalPositiveInt(
+      prTtlDays: parseOptionalInt(env.GC_PR_TTL_DAYS, 3, 1, "positive integer"),
+      mainLruDays: parseOptionalInt(
+        env.GC_MAIN_LRU_DAYS,
+        15,
+        1,
+        "positive integer",
+      ),
+      maxSubrequests: parseOptionalInt(
         env.GC_MAX_SUBREQUESTS,
         defaultMaxGcSubrequests,
+        1,
+        "positive integer",
+      ),
+    },
+    cache: {
+      mainNarinfoMaxAge: parseOptionalInt(
+        env.MAIN_NARINFO_MAX_AGE,
+        DEFAULT_MAIN_NARINFO_MAX_AGE,
+        0,
+        "non-negative integer",
+      ),
+      touchThrottleSeconds: parseOptionalInt(
+        env.TOUCH_THROTTLE_SECONDS,
+        TOUCH_THROTTLE_SECONDS,
+        0,
+        "non-negative integer",
       ),
     },
     adminToken: env.ADMIN_TOKEN?.trim() || null,

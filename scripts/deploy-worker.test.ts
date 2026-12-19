@@ -63,6 +63,50 @@ describe("deploy-worker config merge", () => {
     });
   });
 
+  it("handles libSQL worker config, credential rejection, explicit D1 removal, and cache TTL vars", () => {
+    const base = {
+      name: "firn",
+      main: "src/entry/cloudflare.ts",
+      d1_databases: [
+        {
+          binding: "DB",
+          database_name: "firn",
+          migrations_dir: "migrations",
+        },
+      ],
+    };
+
+    const withPublicLibsql = mergeWranglerConfig(base, null, {
+      FIRN_LIBSQL_URL: "libsql://firn-org.turso.io",
+      FIRN_TOUCH_THROTTLE_SECONDS: "60",
+      FIRN_MAIN_NARINFO_MAX_AGE: "600",
+    });
+
+    expect(withPublicLibsql.d1_databases).toBeUndefined();
+    expect(withPublicLibsql.vars).toEqual({
+      LIBSQL_URL: "libsql://firn-org.turso.io",
+      TOUCH_THROTTLE_SECONDS: "60",
+      MAIN_NARINFO_MAX_AGE: "600",
+    });
+
+    expect(() =>
+      mergeWranglerConfig(base, null, {
+        FIRN_LIBSQL_URL: "libsql://firn-org.turso.io?authToken=secret",
+      }),
+    ).toThrow(/must not embed credentials/);
+
+    const withSecretLibsql = mergeWranglerConfig(base, null, {
+      LIBSQL_URL: "https://firn-org.turso.io?authToken=secret",
+    });
+
+    expect(withSecretLibsql.d1_databases).toBeUndefined();
+    expect(withSecretLibsql.vars?.LIBSQL_URL).toBeUndefined();
+
+    const withClearedD1 = mergeWranglerConfig(base, { d1_databases: [] }, {});
+
+    expect(withClearedD1.d1_databases).toBeUndefined();
+  });
+
   it("rebases relative paths for generated .wrangler/deploy.json", () => {
     const rebased = rebaseWranglerPaths(
       {

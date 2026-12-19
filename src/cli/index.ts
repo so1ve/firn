@@ -166,7 +166,14 @@ const serverMiddleware = middleware({
       type: nonEmptyString,
       placeholder: "<url>",
       env: "LIBSQL_URL",
-      description: "Remote Turso/libSQL URL (overrides --db)",
+      description:
+        "Remote libSQL/Hrana URL, e.g. Turso or sqld (overrides --db)",
+    },
+    libsqlAuthToken: {
+      type: nonEmptyString,
+      placeholder: "<token>",
+      env: "LIBSQL_AUTH_TOKEN",
+      description: "Auth token for --libsql-url",
     },
   }),
 });
@@ -708,7 +715,7 @@ const gcCommand = command("gc", {
 });
 
 const serveCommand = command("serve", {
-  description: "Run a self-hosted Firn server (Node SQLite or libSQL)",
+  description: "Run a self-hosted Firn server (Node SQLite or libSQL/Hrana)",
   use: [serverMiddleware],
   flags: {
     host: {
@@ -737,6 +744,7 @@ const serveCommand = command("serve", {
       port: ctx.flags.port,
       dbPath: ctx.flags.db,
       libsqlUrl: ctx.flags.libsqlUrl,
+      libsqlAuthToken: ctx.flags.libsqlAuthToken,
       gcIntervalMinutes: ctx.flags.gcInterval,
       env: { ...ctx.terminal.env },
     });
@@ -762,12 +770,13 @@ const serveCommand = command("serve", {
 });
 
 const migrateCommand = command("migrate", {
-  description: "Apply SQL migrations to a SQLite or Turso/libSQL database",
+  description: "Apply SQL migrations to a SQLite or libSQL/Hrana database",
   use: [serverMiddleware],
   async run(ctx) {
     const { applied, storage } = await runDatabaseMigrations({
       dbPath: ctx.flags.db,
       libsqlUrl: ctx.flags.libsqlUrl,
+      libsqlAuthToken: ctx.flags.libsqlAuthToken,
       env: { ...ctx.terminal.env },
     });
 

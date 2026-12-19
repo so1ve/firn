@@ -42,13 +42,16 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
 
-      - name: Deploy Worker and apply D1 migrations
+      - name: Deploy Worker and apply migrations
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           FIRN_D1_DATABASE_ID: ${{ vars.FIRN_D1_DATABASE_ID }}
           FIRN_D1_DATABASE_NAME: ${{ vars.FIRN_D1_DATABASE_NAME }}
+          FIRN_LIBSQL_URL: ${{ vars.FIRN_LIBSQL_URL }}
+          LIBSQL_URL: ${{ secrets.LIBSQL_URL }}
+          LIBSQL_AUTH_TOKEN: ${{ secrets.LIBSQL_AUTH_TOKEN }}
           FIRN_WORKER_NAME: ${{ vars.FIRN_WORKER_NAME }}
           FIRN_CUSTOM_DOMAIN: ${{ vars.FIRN_CUSTOM_DOMAIN }}
           FIRN_PUBLIC_BASE_URL: ${{ vars.FIRN_PUBLIC_BASE_URL }}
@@ -58,6 +61,8 @@ jobs:
           FIRN_GC_MAIN_LRU_DAYS: ${{ vars.FIRN_GC_MAIN_LRU_DAYS }}
           FIRN_GC_MAX_SUBREQUESTS: ${{ vars.FIRN_GC_MAX_SUBREQUESTS }}
           FIRN_GC_CRON: ${{ vars.FIRN_GC_CRON }}
+          FIRN_TOUCH_THROTTLE_SECONDS: ${{ vars.FIRN_TOUCH_THROTTLE_SECONDS }}
+          FIRN_MAIN_NARINFO_MAX_AGE: ${{ vars.FIRN_MAIN_NARINFO_MAX_AGE }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             pnpm run deploy -- --dry-run
