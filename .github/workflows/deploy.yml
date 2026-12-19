@@ -50,7 +50,6 @@ jobs:
           FIRN_D1_DATABASE_ID: ${{ vars.FIRN_D1_DATABASE_ID }}
           FIRN_D1_DATABASE_NAME: ${{ vars.FIRN_D1_DATABASE_NAME }}
           FIRN_LIBSQL_URL: ${{ vars.FIRN_LIBSQL_URL }}
-          LIBSQL_URL: ${{ secrets.LIBSQL_URL }}
           LIBSQL_AUTH_TOKEN: ${{ secrets.LIBSQL_AUTH_TOKEN }}
           FIRN_WORKER_NAME: ${{ vars.FIRN_WORKER_NAME }}
           FIRN_CUSTOM_DOMAIN: ${{ vars.FIRN_CUSTOM_DOMAIN }}
@@ -73,12 +72,12 @@ jobs:
             exit 1
           fi
           if [ -n "$FIRN_D1_DATABASE_ID" ]; then
-            if [ -n "$FIRN_LIBSQL_URL" ] || [ -n "$LIBSQL_URL" ]; then
-              echo "::error::Configure either FIRN_D1_DATABASE_ID or FIRN_LIBSQL_URL / LIBSQL_URL, not both."
+            if [ -n "$FIRN_LIBSQL_URL" ]; then
+              echo "::error::Configure either FIRN_D1_DATABASE_ID or FIRN_LIBSQL_URL, not both."
               exit 1
             fi
             pnpm exec cf d1 migrations apply "$FIRN_D1_DATABASE_ID"
-          elif [ -n "$LIBSQL_URL" ] || [ -n "$FIRN_LIBSQL_URL" ]; then
-            node src/cli/index.ts migrate --libsql-url "${LIBSQL_URL:-$FIRN_LIBSQL_URL}"
+          elif [ -n "$FIRN_LIBSQL_URL" ]; then
+            node src/cli/index.ts migrate --libsql-url "$FIRN_LIBSQL_URL"
           fi
           pnpm exec cf deploy

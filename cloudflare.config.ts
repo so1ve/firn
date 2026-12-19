@@ -13,7 +13,6 @@ export interface FirnDeployEnv {
   FIRN_D1_DATABASE_NAME?: string;
   FIRN_D1_DATABASE_ID?: string;
   FIRN_LIBSQL_URL?: string;
-  LIBSQL_URL?: string;
   FIRN_CUSTOM_DOMAIN?: string;
   FIRN_PUBLIC_BASE_URL?: string;
   FIRN_OWNERS_JSON?: string;
@@ -56,12 +55,11 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
   const d1Id = env.FIRN_D1_DATABASE_ID?.trim();
   const explicitD1 = Boolean(d1Name || d1Id);
   const firnLibsqlUrl = env.FIRN_LIBSQL_URL?.trim();
-  const secretLibsqlUrl = env.LIBSQL_URL?.trim();
 
   if (firnLibsqlUrl) {
     if (resolveLibsqlEndpoint(firnLibsqlUrl).authToken !== undefined) {
       throw new Error(
-        "FIRN_LIBSQL_URL must not embed credentials; pass tokens via LIBSQL_AUTH_TOKEN or secret LIBSQL_URL instead of plaintext Worker vars",
+        "FIRN_LIBSQL_URL must not embed credentials; pass tokens via LIBSQL_AUTH_TOKEN instead of plaintext Worker vars",
       );
     }
     if (explicitD1) {
@@ -71,7 +69,6 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
     }
   }
 
-  const useLibsql = Boolean(firnLibsqlUrl || (secretLibsqlUrl && !explicitD1));
   const databaseName = d1Name || "firn";
   const databaseId = mode === "development" ? LOCAL_D1_DATABASE_ID : d1Id;
   const domains = (env.FIRN_CUSTOM_DOMAIN ?? "")
@@ -110,7 +107,7 @@ export function buildFirnConfig(env: FirnDeployEnv, mode?: string) {
       },
       triggers: [triggers.scheduled({ schedule: gcCron })],
       env: {
-        ...(useLibsql
+        ...(firnLibsqlUrl
           ? {}
           : {
               DB: bindings.d1(

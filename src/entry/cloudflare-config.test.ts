@@ -128,23 +128,5 @@ describe("cloudflare.config.ts", () => {
         FIRN_D1_DATABASE_ID: "db-uuid-123",
       }),
     ).toThrow(/not both/);
-
-    const { worker: secretLibsql } = buildFirnConfig({
-      LIBSQL_URL: "https://firn-org.turso.io?authToken=secret",
-    });
-
-    expect(secretLibsql.env.DB).toBeUndefined();
-    expect(secretLibsql.env.LIBSQL_URL).toBeUndefined();
-
-    // Explicit D1 config wins over an unrelated shell LIBSQL_URL
-    const { worker: explicitD1 } = buildFirnConfig({
-      FIRN_D1_DATABASE_ID: "db-uuid-123",
-      LIBSQL_URL: "http://127.0.0.1:8080",
-    });
-
-    expect(explicitD1.env.DB).toEqual(
-      expect.objectContaining({ id: "db-uuid-123" }),
-    );
-    expect(explicitD1.env.LIBSQL_URL).toBeUndefined();
   });
 });

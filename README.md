@@ -54,13 +54,12 @@ repository variables or a gitignored `.env.local` file.
    `cf workers secrets update`.
 
 > **Turso / libSQL (`sqld` / `libsql-server`) instead of D1**: Skip D1 creation,
-> set repository variable `FIRN_LIBSQL_URL` (or repository secret `LIBSQL_URL`
-> if keeping the URL or embedded credentials private) and repository secret
-> `LIBSQL_AUTH_TOKEN` (if required) instead of `FIRN_D1_DATABASE_ID`
-> ([cloudflare.config.ts](cloudflare.config.ts) omits the D1 binding and
-> [.github/workflows/deploy.yml](.github/workflows/deploy.yml) applies
-> `migrations/` over Hrana HTTP), and set `LIBSQL_AUTH_TOKEN` (plus
-> `LIBSQL_URL` if kept secret) in Worker secrets.
+> set repository variable `FIRN_LIBSQL_URL` (without embedded credentials) and
+> repository secret `LIBSQL_AUTH_TOKEN` (if required) instead of
+> `FIRN_D1_DATABASE_ID` ([cloudflare.config.ts](cloudflare.config.ts) omits the
+> D1 binding and [.github/workflows/deploy.yml](.github/workflows/deploy.yml)
+> applies `migrations/` over Hrana HTTP), and upload `LIBSQL_AUTH_TOKEN` as a
+> Worker secret.
 
 To stay up to date in a fork or one-click clone, use **Sync fork** on GitHub or
 run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
@@ -102,10 +101,9 @@ FIRN_OWNERS_JSON='[...]'
 ```
 
 To use Turso or any libSQL / Hrana HTTP service (`sqld` / `libsql-server`)
-instead of D1, skip `cf d1 create`, set `FIRN_LIBSQL_URL` (or `LIBSQL_URL` if
-keeping the URL secret) in `.env.local` instead of `FIRN_D1_DATABASE_ID`, and
-upload `LIBSQL_AUTH_TOKEN` (plus `LIBSQL_URL` if kept secret) as Worker secrets
-in step 3.
+instead of D1, skip `cf d1 create`, set `FIRN_LIBSQL_URL` in `.env.local`
+instead of `FIRN_D1_DATABASE_ID`, and upload `LIBSQL_AUTH_TOKEN` (if required)
+as a Worker secret in step 3.
 
 Environment variables (`vars` in runtime, configured via `FIRN_*` above):
 
@@ -176,8 +174,8 @@ pnpm exec cf workers secrets update ADMIN_TOKEN --worker firn
 
 When using Turso or libSQL instead of D1, apply `migrations/*.sql` with
 `firn migrate --libsql-url ... --libsql-auth-token ...` instead of
-`cf d1 migrations apply`, and upload `LIBSQL_AUTH_TOKEN` (plus `LIBSQL_URL` if
-not set via `FIRN_LIBSQL_URL`) with `cf workers secrets update`.
+`cf d1 migrations apply`, and upload `LIBSQL_AUTH_TOKEN` (if required) with
+`cf workers secrets update`.
 
 > **High-concurrency CI tip**: Enable **Read Replication** on the D1 database in
 > the Cloudflare dashboard. Firn automatically routes read-only cache lookups
