@@ -44,12 +44,23 @@ gitignored `wrangler.local.jsonc`.
 3. Add **Repository Variables** in your fork:
    - `FIRN_DEPLOY` = `true`
    - `FIRN_D1_DATABASE_ID` = `<your-d1-database-id>`
-   - Optional: `FIRN_CUSTOM_DOMAIN` (e.g. `cache.example.com`), `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`, `FIRN_GITHUB_APP_ID`, `FIRN_GC_PR_TTL_DAYS`, `FIRN_GC_MAIN_LRU_DAYS`, `FIRN_GC_MAX_SUBREQUESTS`, `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`, `FIRN_LIBSQL_URL`, `FIRN_MAIN_NARINFO_MAX_AGE`, `FIRN_TOUCH_THROTTLE_SECONDS`
+   - Optional: `FIRN_CUSTOM_DOMAIN` (e.g. `cache.example.com`),
+     `FIRN_PUBLIC_BASE_URL`, `FIRN_OWNERS_JSON`, `FIRN_GITHUB_APP_ID`,
+     `FIRN_GC_PR_TTL_DAYS`, `FIRN_GC_MAIN_LRU_DAYS`, `FIRN_GC_MAX_SUBREQUESTS`,
+     `FIRN_GC_CRON`, `FIRN_WORKER_NAME`, `FIRN_D1_DATABASE_NAME`,
+     `FIRN_LIBSQL_URL`, `FIRN_MAIN_NARINFO_MAX_AGE`,
+     `FIRN_TOUCH_THROTTLE_SECONDS`
 4. Run the **Deploy Worker** workflow once (or push to `main`).
 5. Configure the secrets below in the Cloudflare dashboard or via
    `wrangler secret put`.
 
-> **Turso / libSQL (`sqld` / `libsql-server`) instead of D1**: Skip D1 creation, set repository variable `FIRN_LIBSQL_URL` (or repository secret `LIBSQL_URL` if keeping the URL or embedded credentials private) and repository secret `LIBSQL_AUTH_TOKEN` (if required) instead of `FIRN_D1_DATABASE_ID` ([scripts/deploy-worker.ts](scripts/deploy-worker.ts) omits the D1 binding and applies `migrations/` over Hrana HTTP), and set `LIBSQL_AUTH_TOKEN` (plus `LIBSQL_URL` if kept secret) in Worker secrets.
+> **Turso / libSQL (`sqld` / `libsql-server`) instead of D1**: Skip D1 creation,
+> set repository variable `FIRN_LIBSQL_URL` (or repository secret `LIBSQL_URL`
+> if keeping the URL or embedded credentials private) and repository secret
+> `LIBSQL_AUTH_TOKEN` (if required) instead of `FIRN_D1_DATABASE_ID`
+> ([scripts/deploy-worker.ts](scripts/deploy-worker.ts) omits the D1 binding and
+> applies `migrations/` over Hrana HTTP), and set `LIBSQL_AUTH_TOKEN` (plus
+> `LIBSQL_URL` if kept secret) in Worker secrets.
 
 To stay up to date in a fork or one-click clone, use **Sync fork** on GitHub or
 run the **Sync Upstream** workflow (choosing `latest-release` or `main`).
@@ -95,7 +106,10 @@ overrides:
 }
 ```
 
-To use Turso or any libSQL / Hrana HTTP service (`sqld` / `libsql-server`) instead of D1, skip `wrangler d1 create`, set `"d1_databases": []` in `wrangler.local.jsonc`, and upload `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` as Wrangler secrets in step 3 (or set `LIBSQL_URL` in `vars`).
+To use Turso or any libSQL / Hrana HTTP service (`sqld` / `libsql-server`)
+instead of D1, skip `wrangler d1 create`, set `"d1_databases": []` in
+`wrangler.local.jsonc`, and upload `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN` as
+Wrangler secrets in step 3 (or set `LIBSQL_URL` in `vars`).
 
 Environment variables (`vars`):
 
@@ -103,9 +117,13 @@ Environment variables (`vars`):
   audience).
 - `GC_PR_TTL_DAYS` / `GC_MAIN_LRU_DAYS`: PR expiry (default `3`) and
   closure-safe main LRU (default `15`).
-- `GC_MAX_SUBREQUESTS`: max GitHub API subrequests per GC invocation (default `40` with D1, `20` with `LIBSQL_URL` on Cloudflare Workers Free; increase on Workers Paid, e.g. `800`).
-- `MAIN_NARINFO_MAX_AGE`: `Cache-Control` `max-age` in seconds for main-cache `.narinfo` responses (optional; default `3600`).
-- `TOUCH_THROTTLE_SECONDS`: minimum interval in seconds between `last_accessed_at` updates on cache hits (optional; default `86400`).
+- `GC_MAX_SUBREQUESTS`: max GitHub API subrequests per GC invocation (default
+  `40` with D1, `20` with `LIBSQL_URL` on Cloudflare Workers Free; increase on
+  Workers Paid, e.g. `800`).
+- `MAIN_NARINFO_MAX_AGE`: `Cache-Control` `max-age` in seconds for main-cache
+  `.narinfo` responses (optional; default `3600`).
+- `TOUCH_THROTTLE_SECONDS`: minimum interval in seconds between
+  `last_accessed_at` updates on cache hits (optional; default `86400`).
 - `GITHUB_APP_ID`: numeric GitHub App ID (optional; required for local manual
   pushes and private GHCR package pull fallback).
 - `OWNERS_JSON`: JSON array of allowed GitHub users/orgs, for example:
@@ -141,7 +159,9 @@ must also be listed in `allowed_repos`).
 
 #### 3. Upload secrets and deploy
 
-See [.dev.vars.example](.dev.vars.example) for local development. In production, set secrets via Wrangler and deploy (`pnpm run deploy` applies migrations and deploys the Worker):
+See [.dev.vars.example](.dev.vars.example) for local development. In production,
+set secrets via Wrangler and deploy (`pnpm run deploy` applies migrations and
+deploys the Worker):
 
 ```sh
 pnpm exec wrangler secret put MAIN_SIGNING_KEY < main.key
@@ -154,7 +174,10 @@ pnpm exec wrangler secret put ADMIN_TOKEN
 pnpm run deploy
 ```
 
-When using Turso or libSQL instead of D1, also include `LIBSQL_AUTH_TOKEN` (and `LIBSQL_URL` if not in `vars`) in your Wrangler secrets, and apply `migrations/*.sql` separately with `firn migrate` if `LIBSQL_URL` is not in `vars` or your deploy shell environment.
+When using Turso or libSQL instead of D1, also include `LIBSQL_AUTH_TOKEN`
+(and `LIBSQL_URL` if not in `vars`) in your Wrangler secrets, and apply
+`migrations/*.sql` separately with `firn migrate` if `LIBSQL_URL` is not in
+`vars` or your deploy shell environment.
 
 > **High-concurrency CI tip**: Enable **Read Replication** on the D1 database in
 > the Cloudflare dashboard. Firn automatically routes read-only cache lookups
@@ -184,7 +207,12 @@ export PR_SIGNING_KEY_FILE=/path/to/pr.key
 firn serve --host 0.0.0.0 --port 8787 --db /var/lib/firn/firn.db
 ```
 
-Pass `--libsql-url` and `--libsql-auth-token` (or set `LIBSQL_URL` / `LIBSQL_AUTH_TOKEN`) to store index state in Turso or any libSQL / Hrana endpoint instead of a local SQLite file. `LIBSQL_URL` accepts `libsql://`, `https://`, `http://`, `wss://`, and `ws://` URLs (including self-hosted `sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` / `?jwt=`). Set `--gc-interval 0` (or `GC_INTERVAL_MINUTES=0`) to disable built-in periodic GC.
+Pass `--libsql-url` and `--libsql-auth-token` (or set `LIBSQL_URL` /
+`LIBSQL_AUTH_TOKEN`) to store index state in Turso or any libSQL / Hrana
+endpoint instead of a local SQLite file. `LIBSQL_URL` accepts `libsql://`,
+`https://`, `http://`, `wss://`, and `ws://` URLs (including self-hosted
+`sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` / `?jwt=`). Set
+`--gc-interval 0` (or `GC_INTERVAL_MINUTES=0`) to disable built-in periodic GC.
 
 ### Docker
 
@@ -228,7 +256,15 @@ and `LoadCredential` secret wiring:
 
 ## Other Serverless Platforms (Turso / libSQL)
 
-[src/entry/web.ts](src/entry/web.ts) exports a standard Web Fetch handler (`default.fetch` and `createWebApp`) backed by Turso or any libSQL / Hrana HTTP endpoint (`LIBSQL_URL` and optional `LIBSQL_AUTH_TOKEN`), with zero native dependencies and zero filesystem access at runtime. `LIBSQL_URL` accepts `libsql://`, `https://`, `http://`, `wss://`, and `ws://` URLs (including self-hosted `sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` / `?jwt=`). Before deploying (or after adding migrations), apply `migrations/*.sql` once with `firn migrate` (passing `--libsql-url` / `--libsql-auth-token` or environment variables):
+[src/entry/web.ts](src/entry/web.ts) exports a standard Web Fetch handler
+(`default.fetch` and `createWebApp`) backed by Turso or any libSQL / Hrana HTTP
+endpoint (`LIBSQL_URL` and optional `LIBSQL_AUTH_TOKEN`), with zero native
+dependencies and zero filesystem access at runtime. `LIBSQL_URL` accepts
+`libsql://`, `https://`, `http://`, `wss://`, and `ws://` URLs (including
+self-hosted `sqld` / `libsql-server`, `?tls=0`, and inline `?authToken=` /
+`?jwt=`). Before deploying (or after adding migrations), apply
+`migrations/*.sql` once with `firn migrate` (passing `--libsql-url` /
+`--libsql-auth-token` or environment variables):
 
 ```sh
 LIBSQL_URL=libsql://... LIBSQL_AUTH_TOKEN=... firn migrate
