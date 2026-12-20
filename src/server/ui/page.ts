@@ -17,10 +17,8 @@ import type {
   StorePathSummary,
 } from "../../shared/protocol.ts";
 
-export interface DashboardData {
+export interface OverviewData {
   publicBaseUrl: string;
-  mainPublicKey: string;
-  prPublicKey: string;
   adminEnabled: boolean;
   gc: { prTtlDays: number; mainLruDays: number };
   mainPaths: number;
@@ -28,8 +26,13 @@ export interface DashboardData {
   activePrs: number;
   owners: OwnerStatusSummary[];
   prs: PrScopeSummary[];
-  paths: StorePathSummary[];
   now: number;
+}
+
+export interface DashboardData extends OverviewData {
+  mainPublicKey: string;
+  prPublicKey: string;
+  paths: StorePathSummary[];
 }
 
 const enc = encodeURIComponent;
@@ -169,7 +172,76 @@ export function renderPathRows(
   `;
 }
 
-function renderPrsBody(data: DashboardData) {
+function renderScopeOptions(prs: readonly PrScopeSummary[]) {
+  const scopes = [
+    MAIN_SCOPE,
+    ...prs.map((pr) => prScope(pr.owner_id, pr.repo, pr.pr_number)),
+  ];
+
+  return html`
+    <option value="">All scopes</option>
+    ${scopes.map(
+      (s) => html`
+        <option value="${s}">${s}</option>
+      `,
+    )}
+  `;
+}
+
+function computeOwnerTotals(owners: readonly OwnerStatusSummary[]) {
+  let totalBlobs = 0;
+  let totalBytes = 0;
+  let totalUnref = 0;
+  let totalBlocked = 0;
+  let maxOwnerBytes = 1;
+  for (const owner of owners) {
+    totalBlobs += owner.total_blobs;
+    totalBytes += owner.total_bytes;
+    totalUnref += owner.unreferenced_blobs;
+    totalBlocked += owner.blocked_blobs.length;
+    maxOwnerBytes = Math.max(maxOwnerBytes, owner.total_bytes);
+  }
+
+  return { totalBlobs, totalBytes, totalUnref, totalBlocked, maxOwnerBytes };
+}
+
+const renderSummaryLine = (
+  data: OverviewData,
+  totals: ReturnType<typeof computeOwnerTotals>,
+) => html`
+  <div class="summary-line" aria-label="Cache summary">
+    <span>
+      <strong>${data.mainPaths}</strong>
+      main
+    </span>
+    <span>
+      <strong>${data.prPaths}</strong>
+      PR (${data.activePrs} active)
+    </span>
+    <span>
+      <strong>${totals.totalBlobs}</strong>
+      blobs (${formatBytes(totals.totalBytes)})
+    </span>
+    <span>priority ${CACHE_PRIORITY}</span>
+    <span>PR ${data.gc.prTtlDays}d / LRU ${data.gc.mainLruDays}d</span>
+    ${
+      totals.totalUnref > 0
+        ? html`
+            <span>${totals.totalUnref} unreferenced</span>
+          `
+        : ""
+    }
+    ${
+      totals.totalBlocked > 0
+        ? html`
+            <span class="warn-text">${totals.totalBlocked} gc-blocked</span>
+          `
+        : ""
+    }
+  </div>
+`;
+
+function renderPrsBody(data: OverviewData) {
   if (data.prs.length === 0) {
     return html`
       <p class="empty-line">No active PR overlays.</p>
@@ -197,7 +269,8 @@ function renderPrsBody(data: DashboardData) {
         </thead>
         <tbody>
           ${data.prs.map((pr) => {
-            const overlayUrl = `${data.publicBaseUrl}/pr/${pr.owner_id}/${pr.repo}/${pr.pr_number}`;
+            const repoPath = `${enc(pr.owner_id)}/${enc(pr.repo)}`;
+            const overlayUrl = `${data.publicBaseUrl}/pr/${repoPath}/${pr.pr_number}`;
             const ttl = formatRemainingTtl(
               data.now,
               pr.updated_at,
@@ -209,7 +282,6 @@ function renderPrsBody(data: DashboardData) {
                 : ttl.state === "warn"
                   ? "warn-text"
                   : "muted";
-            const repoPath = `${enc(pr.owner_id)}/${enc(pr.repo)}`;
 
             return html`
               <tr>
@@ -369,19 +441,33 @@ function renderOwnersBody(
   `;
 }
 
+export function renderOverviewFragments(data: OverviewData) {
+  const totals = computeOwnerTotals(data.owners);
+
+  return {
+    summary_html: String(renderSummaryLine(data, totals)),
+    prs_html: String(
+      renderSection(
+        "prs-heading",
+        "Active PR Overlays",
+        data.prs.length,
+        renderPrsBody(data),
+      ),
+    ),
+    owners_html: String(
+      renderSection(
+        "owners-heading",
+        "Owners & Storage",
+        data.owners.length,
+        renderOwnersBody(data.owners, totals.maxOwnerBytes),
+      ),
+    ),
+    scopes_html: String(renderScopeOptions(data.prs)),
+  };
+}
+
 export function renderDashboardPage(data: DashboardData) {
-  let totalBlobs = 0;
-  let totalBytes = 0;
-  let totalUnref = 0;
-  let totalBlocked = 0;
-  let maxOwnerBytes = 1;
-  for (const owner of data.owners) {
-    totalBlobs += owner.total_blobs;
-    totalBytes += owner.total_bytes;
-    totalUnref += owner.unreferenced_blobs;
-    totalBlocked += owner.blocked_blobs.length;
-    maxOwnerBytes = Math.max(maxOwnerBytes, owner.total_bytes);
-  }
+  const totals = computeOwnerTotals(data.owners);
 
   const host = new URL(data.publicBaseUrl).host;
   const snippets = [
@@ -400,10 +486,6 @@ export function renderDashboardPage(data: DashboardData) {
       label: "PR Overlay",
       code: `extra-substituters = ${data.publicBaseUrl}/pr/<owner>/<repo>/<number>\nextra-trusted-public-keys = ${data.mainPublicKey} ${data.prPublicKey}`,
     },
-  ];
-  const scopes = [
-    MAIN_SCOPE,
-    ...data.prs.map((pr) => prScope(pr.owner_id, pr.repo, pr.pr_number)),
   ];
 
   const pathsRows = renderPathRows(
@@ -488,39 +570,7 @@ export function renderDashboardPage(data: DashboardData) {
               }
             </div>
 
-            <div class="summary-line" aria-label="Cache summary">
-              <span>
-                <strong>${data.mainPaths}</strong>
-                main
-              </span>
-              <span>
-                <strong>${data.prPaths}</strong>
-                PR (${data.activePrs} active)
-              </span>
-              <span>
-                <strong>${totalBlobs}</strong>
-                blobs (${formatBytes(totalBytes)})
-              </span>
-              <span>priority ${CACHE_PRIORITY}</span>
-              <span>
-                PR ${data.gc.prTtlDays}d / LRU ${data.gc.mainLruDays}d
-              </span>
-              ${
-                totalUnref > 0
-                  ? html`
-                      <span>${totalUnref} unreferenced</span>
-                    `
-                  : ""
-              }
-              ${
-                totalBlocked > 0
-                  ? html`
-                      <span class="warn-text">${totalBlocked} gc-blocked</span>
-                    `
-                  : ""
-              }
-            </div>
-
+            ${renderSummaryLine(data, totals)}
             ${
               data.adminEnabled
                 ? html`
@@ -556,9 +606,12 @@ export function renderDashboardPage(data: DashboardData) {
                     (s, i) => html`
                       <button
                         type="button"
+                        id="tab-${s.id}"
                         class="tab-btn"
                         role="tab"
                         aria-selected="${i === 0 ? "true" : "false"}"
+                        aria-controls="panel-${s.id}"
+                        tabindex="${i === 0 ? "0" : "-1"}"
                         data-tab="${s.id}"
                       >
                         ${s.label}
@@ -578,7 +631,10 @@ export function renderDashboardPage(data: DashboardData) {
               ${snippets.map(
                 (s, i) => html`
                   <div
+                    id="panel-${s.id}"
                     class="code-block"
+                    role="tabpanel"
+                    aria-labelledby="tab-${s.id}"
                     data-panel="${s.id}"
                     ${i === 0 ? "" : "hidden"}
                   >
@@ -592,7 +648,7 @@ export function renderDashboardPage(data: DashboardData) {
               <div class="sec-head">
                 <div class="sec-title">
                   <h2 id="paths-heading">Store Paths</h2>
-                  <span id="paths-status" class="sec-count">
+                  <span id="paths-status" class="sec-count" role="status">
                     ${data.paths.length} shown
                   </span>
                 </div>
@@ -612,10 +668,12 @@ export function renderDashboardPage(data: DashboardData) {
                       o.name,
                     ]),
                   ])}
-                  ${renderFilterSelect("filter-scope", "Filter by scope", [
-                    ["", "All scopes"],
-                    ...scopes.map((s): [string, string] => [s, s]),
-                  ])}
+                  <label class="sr-only" for="filter-scope">
+                    Filter by scope
+                  </label>
+                  <select id="filter-scope">
+                    ${renderScopeOptions(data.prs)}
+                  </select>
                   ${renderFilterSelect("filter-limit", "Result limit", [
                     ["50", "50"],
                     ["100", "100"],
@@ -693,7 +751,7 @@ export function renderDashboardPage(data: DashboardData) {
               "owners-heading",
               "Owners & Storage",
               data.owners.length,
-              renderOwnersBody(data.owners, maxOwnerBytes),
+              renderOwnersBody(data.owners, totals.maxOwnerBytes),
             )}
           </main>
 

@@ -40,7 +40,7 @@ function takeBytes(queue: Uint8Array[], count: number): Uint8Array {
   if (count === 0) {
     return new Uint8Array(0);
   }
-  if (queue.length === 1 && queue[0].byteLength === count) {
+  if (queue[0].byteLength === count) {
     return queue.shift()!;
   }
 
@@ -68,9 +68,11 @@ function parseRetryDelayMs(
   body: string,
   attempt: number,
 ): number {
-  const header = response.headers.get("retry-after");
+  const header = response.headers.get("retry-after")?.trim();
   if (header) {
-    const seconds = Number(header);
+    const seconds = /^\d+(?:\.\d+)?$/.test(header)
+      ? Number(header)
+      : Number.NaN;
     if (Number.isFinite(seconds) && seconds >= 0) {
       return Math.min(Math.ceil(seconds * 1000), MAX_RETRY_DELAY_MS);
     }
@@ -186,20 +188,28 @@ export class OciClient {
       },
     });
     if (!response.ok) {
-      throw new Error(
+      throw new OciHttpError(
+        response.status,
         `manifest ${manifestDigest} not found in ${repository} (${response.status}): ${await readBody(response)}`,
       );
     }
 
     const manifest = await response.json<{
-      layers?: { digest: string; size: number }[];
+      layers?: unknown;
     }>();
     const expectedLayerDigest = `sha256:${blobDigestHex.toLowerCase()}`;
-    const found = (manifest.layers ?? []).some(
-      (layer) =>
-        layer.digest.toLowerCase() === expectedLayerDigest &&
-        layer.size === expectedSize,
-    );
+    const found =
+      Array.isArray(manifest.layers) &&
+      manifest.layers.some(
+        (layer: unknown) =>
+          typeof layer === "object" &&
+          layer !== null &&
+          "digest" in layer &&
+          "size" in layer &&
+          typeof layer.digest === "string" &&
+          layer.digest.toLowerCase() === expectedLayerDigest &&
+          layer.size === expectedSize,
+      );
     if (!found) {
       throw new Error(
         `manifest ${manifestDigest} in ${repository} does not reference layer ${expectedLayerDigest} of size ${expectedSize}`,
@@ -236,7 +246,10 @@ export class OciClient {
       return new URL(location, this.#registryUrl).toString();
     }
 
-    throw new Error(
+    await response.body?.cancel();
+
+    throw new OciHttpError(
+      response.status,
       `expected redirect from ${blobUrl}, got status ${response.status}`,
     );
   }
@@ -424,15 +437,22 @@ export class OciClient {
       const finalUrl = new URL(uploadUrl);
       finalUrl.searchParams.set("digest", digest);
 
-      const put = await fetch(finalUrl.toString(), {
-        method: "PUT",
-        headers: {
-          "Authorization": `Bearer ${await resolveToken(pushToken)}`,
-          "Content-Type": "application/octet-stream",
-          "Content-Length": String(payload.byteLength),
-        },
-        body: payload as BodyInit,
-      });
+      let put: Response;
+      try {
+        put = await fetch(finalUrl.toString(), {
+          method: "PUT",
+          headers: {
+            "Authorization": `Bearer ${await resolveToken(pushToken)}`,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(payload.byteLength),
+          },
+          body: payload as BodyInit,
+        });
+      } catch (error) {
+        await this.#cancelUploadSession(uploadUrl, pushToken);
+
+        throw error;
+      }
       if (put.status === 201 || put.ok) {
         await put.body?.cancel();
 
@@ -440,6 +460,7 @@ export class OciClient {
       }
 
       const body = await readBody(put);
+      await this.#cancelUploadSession(uploadUrl, pushToken);
       if (RETRYABLE_STATUSES.has(put.status) && attempt < MAX_RETRIES) {
         await sleep(parseRetryDelayMs(put, body, attempt));
 
@@ -514,10 +535,10 @@ export class OciClient {
       );
     }
 
-    const digestHeader = response.headers.get("docker-content-digest");
+    const digestHeader = response.headers.get("docker-content-digest")?.trim();
     await response.body?.cancel();
     if (digestHeader) {
-      return digestHeader;
+      return digestHeader.toLowerCase();
     }
 
     return `sha256:${encodeHex(new Uint8Array(await crypto.subtle.digest("SHA-256", manifestBytes)))}`;

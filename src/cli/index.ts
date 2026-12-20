@@ -37,7 +37,7 @@ import {
   renderSection,
   renderTable,
 } from "./format.ts";
-import { runPush } from "./push.ts";
+import { fetchWithRetry, runPush } from "./push.ts";
 
 const nonEmptyString = Types.String({ trim: true, nonEmpty: true });
 
@@ -58,11 +58,18 @@ const styledCount = (
 const printJson = (log: Logger, data: unknown): void =>
   log.raw(JSON.stringify(data, null, 2));
 
+const maxGcRounds = 2000;
+
 async function drainGc(
   adminRequest: <T>(method: string, apiPath: string) => Promise<T>,
   dryRun: boolean,
-  onProgress?: (rounds: number, deletedTotal: number, added: number) => void,
-): Promise<{ report: GcReport; rounds: number }> {
+  onProgress?: (
+    rounds: number,
+    deletedTotal: number,
+    added: number,
+    scanning: boolean,
+  ) => void,
+): Promise<{ report: GcReport; rounds: number; capped: boolean }> {
   const report: GcReport = {
     pr_paths_removed: 0,
     main_paths_removed: 0,
@@ -89,13 +96,21 @@ async function drainGc(
 
     const madeProgress =
       step.blobs_deleted > 0 ||
-      step.blobs_blocked > 0 ||
       step.pr_paths_removed > 0 ||
-      step.main_paths_removed > 0;
+      step.main_paths_removed > 0 ||
+      Boolean(step.scan_progressed);
     if (dryRun || step.blobs_skipped === 0 || !madeProgress) {
-      return { report, rounds };
+      return { report, rounds, capped: false };
     }
-    onProgress?.(rounds, report.blobs_deleted, step.blobs_deleted);
+    if (rounds >= maxGcRounds) {
+      return { report, rounds, capped: true };
+    }
+    onProgress?.(
+      rounds,
+      report.blobs_deleted,
+      step.blobs_deleted,
+      Boolean(step.scan_progressed),
+    );
   }
 }
 
@@ -126,7 +141,7 @@ const adminMiddleware = middleware({
     return {
       adminRequest: async <T>(method: string, apiPath: string): Promise<T> => {
         const url = `${baseUrl}${apiPath}`;
-        const response = await fetch(url, {
+        const response = await fetchWithRetry(url, {
           method,
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -301,7 +316,14 @@ const keygenCommand = command("keygen <name>", {
     const pair = await SigningKeyPair.generate(ctx.args.name);
     const [secret, pub] = [pair.secretString(), pair.publicString()];
     if (ctx.flags.secretOut) {
-      fs.writeFileSync(ctx.flags.secretOut, `${secret}\n`, { mode: 0o600 });
+      // Tighten pre-existing files before writing secret material
+      const fd = fs.openSync(ctx.flags.secretOut, "w", 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeFileSync(fd, `${secret}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
     }
     if (ctx.flags.publicOut) {
       fs.writeFileSync(ctx.flags.publicOut, `${pub}\n`);
@@ -587,7 +609,7 @@ const prLsCommand = command("ls", {
             }),
             col("OVERLAY URL", (item) =>
               theme.muted(
-                `${status.public_base_url}/pr/${item.owner_id}/${item.repo}/${item.pr_number}`,
+                `${status.public_base_url}/pr/${encodeURIComponent(item.owner_id)}/${encodeURIComponent(item.repo)}/${item.pr_number}`,
               ),
             ),
           ],
@@ -650,9 +672,13 @@ const gcCommand = command("gc", {
             const drained = await drainGc(
               ctx.state.adminRequest,
               ctx.flags.dryRun,
-              (rounds, total, added) => {
+              (rounds, total, added, scanning) => {
                 spinner.message(
-                  `round ${rounds}: ${total} blobs deleted (+${added})`,
+                  added === 0 && scanning
+                    ? `round ${rounds}: ${total} blobs deleted (scanning GHCR versions...)`
+                    : added === 0
+                      ? `round ${rounds}: ${total} blobs deleted`
+                      : `round ${rounds}: ${total} blobs deleted (+${added})`,
                 );
               },
             );
@@ -662,7 +688,10 @@ const gcCommand = command("gc", {
           },
         );
 
-    const { report, rounds } = result;
+    const { report, rounds, capped } = result;
+    if (capped || report.blob_errors > 0) {
+      process.exitCode = 1;
+    }
     if (ctx.flags.json) {
       printJson(ctx.log, report);
 
@@ -703,9 +732,13 @@ const gcCommand = command("gc", {
           "Garbage Collection",
           ctx.flags.dryRun
             ? theme.warn("dry-run")
-            : theme.success(
-                rounds > 1 ? `completed (${rounds} rounds)` : "completed",
-              ),
+            : capped
+              ? theme.warn(`stopped after ${rounds} rounds (more blobs remain)`)
+              : report.blob_errors > 0
+                ? theme.error(`completed with ${report.blob_errors} error(s)`)
+                : theme.success(
+                    rounds > 1 ? `completed (${rounds} rounds)` : "completed",
+                  ),
         ),
         "",
         renderKv(theme, rows),

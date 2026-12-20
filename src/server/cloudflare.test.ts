@@ -35,7 +35,15 @@ import {
   evictStaleMainPaths,
   getNarInfo,
   listUnreferencedBlobs,
+  listUnreferencedBlobsByManifests,
+  saveGcPackageCursor,
 } from "./db.ts";
+import { runGc } from "./gc.ts";
+import {
+  mintInstallationToken,
+  openGhcrPackage,
+  verifyOidcToken,
+} from "./github.ts";
 import type { HranaPipelineRequestBody } from "./hrana-test-helper.ts";
 import { createMockHranaServer } from "./hrana-test-helper.ts";
 
@@ -310,6 +318,7 @@ describe("firn worker", () => {
   let rsa: Awaited<ReturnType<typeof generateRsaPair>>;
   let store: MockStore;
   let testEnv: CloudflareWorkerEnv & { DB: D1Database };
+  let testOriginId = 0;
 
   async function callWorker(
     input: Request | string,
@@ -339,7 +348,7 @@ describe("firn worker", () => {
     event_name?: string;
   }) =>
     signJwt(rsa.privateKey, {
-      iss: "https://oidc.mock",
+      iss: testEnv.GITHUB_OIDC_ISSUER,
       aud: "https://cache.so1ve.dev",
       exp: unixNow() + 300,
       repository_owner_id: "58381667",
@@ -477,9 +486,9 @@ describe("firn worker", () => {
       GITHUB_WEBHOOK_SECRET: "whsec_test",
       MANUAL_TOKENS_JSON: JSON.stringify({ so1ve: ["manual-secret-token"] }),
       ADMIN_TOKEN: "admin-secret-token",
-      GHCR_REGISTRY_URL: "https://ghcr.mock",
-      GITHUB_API_URL: "https://api.github.mock",
-      GITHUB_OIDC_ISSUER: "https://oidc.mock",
+      GHCR_REGISTRY_URL: `https://ghcr-${++testOriginId}.mock`,
+      GITHUB_API_URL: `https://api-${testOriginId}.github.mock`,
+      GITHUB_OIDC_ISSUER: `https://oidc-${testOriginId}.mock`,
     });
   });
 
@@ -1091,13 +1100,37 @@ describe("firn worker", () => {
     expect(narRes.headers.get("location")).toContain(
       "/cdn/so1ve/private-repo-cache/sha256:",
     );
-    expect(installTokenCalls).toBe(2);
+    expect(installTokenCalls).toBe(1);
 
     tokenStatus = 404;
-    const failedRes = await callWorker(`/nar/${blobHex}.nar.zst`);
+    const missingHash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const missingBlobHex = "e".repeat(64);
+    const zeroNarHash =
+      "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+    await commitEntries(d1Adapter(testEnv.DB), [
+      {
+        ownerId: "so1ve",
+        scope: MAIN_SCOPE,
+        prInfo: null,
+        ghcrPackage: "missing-repo-cache",
+        manifestDigest: `sha256:${"e".repeat(64)}`,
+        blobDigest: missingBlobHex,
+        fileSize: 19,
+        storeHash: missingHash,
+        storePath: `/nix/store/${missingHash}-miss`,
+        narHash: zeroNarHash,
+        narSize: 19,
+        fileHash: zeroNarHash,
+        deriver: null,
+        references: [],
+        signature: "cache.so1ve.dev-1:sig",
+        now: unixNow(),
+      },
+    ]);
+    const failedRes = await callWorker(`/nar/${missingBlobHex}.nar.zst`);
 
     expect(failedRes.status).toBe(500);
-    expect(installTokenCalls).toBe(2);
+    expect(installTokenCalls).toBe(1);
   });
 
   it("stops GHCR version listing early and reuses cached ghcr_version_id across GC rounds", async () => {
@@ -1176,9 +1209,9 @@ describe("firn worker", () => {
       await callAdmin("/api/v1/admin/gc", "POST")
     ).json<GcReport>();
 
-    expect(versionsListCalls).toBe(1);
+    // Round 2 reuses the cached installation token and runs 1 orphan sweep list page within budget
+    expect(versionsListCalls).toBe(2);
     expect(round2.blobs_deleted).toBe(2);
-    // sweepOrphanManifests hits the 5-subrequest budget because the live blob keeps the package in DB.
     expect(round2.blobs_skipped).toBe(1);
     await expect(
       listUnreferencedBlobs(d1Adapter(testEnv.DB), "so1ve"),
@@ -1324,6 +1357,169 @@ describe("firn worker", () => {
     expect(report.last_error).toContain("404");
     expect(report.last_error).toContain("Package not found.");
     expect(deleteCalls).toBe(1);
+  });
+
+  it("advances a persistent cursor past live GHCR pages to drain >100 unreferenced blobs", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/big" });
+    const { blobHex: liveBlobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/big-cache",
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-live-big",
+      "live-big-nar",
+    );
+    const liveVersion = store.versions.get("so1ve/big-cache")![0];
+    const versions: MockVersion[] = [];
+    for (let i = 0; i < 249; i += 1) {
+      versions.push({
+        id: 10_000 + i,
+        name: `sha256:${String(i).padStart(64, "a")}`,
+      });
+    }
+    // Place the live blob on page 3 alongside unreferenced entries to verify it stays uncached
+    versions.push(liveVersion);
+
+    const createdAt = unixNow() - 60;
+    const unrefInserts = [];
+    for (let i = 0; i < 110; i += 1) {
+      const manifestDigest = `sha256:${String(i).padStart(64, "b")}`;
+      const blobDigest = String(i).padStart(64, "c");
+      versions.push({ id: 20_000 + i, name: manifestDigest });
+      unrefInserts.push({
+        sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+              VALUES ('so1ve', 'big-cache', ?1, ?2, 16, ?3)`,
+        params: [manifestDigest, blobDigest, createdAt],
+      });
+    }
+    await db.batch(unrefInserts);
+    store.versions.set("so1ve/big-cache", versions);
+
+    testEnv.GC_MAX_SUBREQUESTS = "5";
+    const round1 = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(round1.blobs_deleted).toBe(0);
+    expect(round1.blob_errors).toBe(0);
+    expect(round1.scan_progressed).toBeTruthy();
+
+    const cursorAfterRound1 = await db.first<{
+      next_offset: number;
+      scan_started_at: number;
+    }>(
+      "SELECT next_offset, scan_started_at FROM gc_package_cursors WHERE owner_id = 'so1ve' AND ghcr_package = 'big-cache'",
+    );
+
+    expect(cursorAfterRound1?.next_offset).toBe(200);
+
+    let rounds = 1;
+    let lastReport = round1;
+    while (rounds < 100) {
+      const madeProgress =
+        lastReport.blobs_deleted > 0 ||
+        lastReport.blobs_blocked > 0 ||
+        lastReport.pr_paths_removed > 0 ||
+        lastReport.main_paths_removed > 0 ||
+        Boolean(lastReport.scan_progressed);
+      if (lastReport.blobs_skipped === 0 || !madeProgress) {
+        break;
+      }
+      rounds += 1;
+      lastReport = await (
+        await callAdmin("/api/v1/admin/gc", "POST")
+      ).json<GcReport>();
+
+      expect(lastReport.blob_errors).toBe(0);
+    }
+
+    expect(store.deletedVersions).toHaveLength(110);
+    await expect(listUnreferencedBlobs(db, "so1ve")).resolves.toEqual([]);
+
+    const cursorCount = await db.first<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM gc_package_cursors",
+    );
+
+    expect(cursorCount?.count).toBe(0);
+
+    const liveBlobRow = await db.first<{ ghcr_version_id: number | null }>(
+      "SELECT ghcr_version_id FROM blobs WHERE blob_digest = ?1",
+      [liveBlobHex],
+    );
+
+    expect(liveBlobRow?.ghcr_version_id).toBeNull();
+  });
+
+  it("aborts a package on 403 scope denial and stops auto-drain after caching version IDs", async () => {
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let deleteCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        if (
+          req.method.toUpperCase() === "DELETE" &&
+          new URL(req.url).pathname.includes("/versions/")
+        ) {
+          deleteCalls += 1;
+
+          return Response.json(
+            {
+              message:
+                "You need at least delete:packages and read:packages scopes to delete a package version.",
+            },
+            { status: 403 },
+          );
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const db = d1Adapter(testEnv.DB);
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/scope-denied" });
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/scope-denied-cache",
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-live",
+      "live-nar",
+    );
+    const existing = store.versions.get("so1ve/scope-denied-cache") ?? [];
+    const createdAt = unixNow() - 60;
+    const inserts = [];
+    for (let i = 0; i < 3; i += 1) {
+      const manifestDigest = `sha256:${String(i).padStart(64, "d")}`;
+      const blobDigest = String(i).padStart(64, "e");
+      existing.push({ id: 5000 + i, name: manifestDigest });
+      inserts.push({
+        sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+              VALUES ('so1ve', 'scope-denied-cache', ?1, ?2, 16, ?3)`,
+        params: [manifestDigest, blobDigest, createdAt],
+      });
+    }
+    await db.batch(inserts);
+    store.versions.set("so1ve/scope-denied-cache", existing);
+
+    const round1 = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(deleteCalls).toBe(1);
+    expect(round1.blobs_deleted).toBe(0);
+    expect(round1.blob_errors).toBe(1);
+    expect(round1.blobs_skipped).toBe(2);
+    expect(round1.last_error).toContain("403");
+    expect(round1.scan_progressed).toBeTruthy();
+
+    const round2 = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(deleteCalls).toBe(2);
+    expect(round2.blobs_deleted).toBe(0);
+    expect(round2.blob_errors).toBe(1);
+    expect(round2.blobs_skipped).toBe(2);
+    expect(round2.scan_progressed).toBeUndefined();
   });
 
   it("uses GITHUB_PACKAGES_TOKEN directly for GC without a GitHub App installation", async () => {
@@ -1730,21 +1926,21 @@ describe("firn worker", () => {
       await waitOnExecutionContext(ctx);
     }
 
-    // Run 1 fails listing -> must NOT advance lastOrphanSweepAt.
+    // Run 1 fails listing (1 attempt + 1 retry within subrequest reserve) and must not advance lastOrphanSweepAt
     await runScheduled();
 
-    expect(versionsListCalls).toBe(1);
+    expect(versionsListCalls).toBe(2);
 
-    // Run 2 scans 2 pages up to the 5-subrequest budget with 0 orphans -> advances lastOrphanSweepAt.
+    // Run 2 reuses the cached token and scans 3 pages (211 versions) with 0 orphans, advancing lastOrphanSweepAt
     failListing = false;
     await runScheduled();
 
-    expect(versionsListCalls).toBe(3);
+    expect(versionsListCalls).toBe(5);
 
-    // Run 3 skips orphan sweep instead of re-scanning page 1 every 30 minutes.
+    // Run 3 skips orphan sweep instead of re-scanning page 1 every 30 minutes
     await runScheduled();
 
-    expect(versionsListCalls).toBe(3);
+    expect(versionsListCalls).toBe(5);
   });
 
   it("touches stale last_accessed_at on NAR download, rejects non-numeric PR params, and rejects identical signing key material", async () => {
@@ -2076,5 +2272,970 @@ describe("firn worker", () => {
 
     expect(invalidUrlBody).toContain("invalid LIBSQL_URL");
     expect(invalidUrlBody).not.toContain("secret-token-without-scheme");
+  });
+
+  it("queries >bindChunk unreferenced manifests via json_each and tightens OIDC/GHCR boundaries", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const createdAt = unixNow() - 60;
+    const digests: string[] = [];
+    const inserts = [];
+    for (let i = 0; i < 120; i += 1) {
+      const manifestDigest = `sha256:${String(i).padStart(64, "a")}`;
+      digests.push(manifestDigest);
+      inserts.push({
+        sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+              VALUES ('so1ve', 'bulk-cache', ?1, ?2, 16, ?3)`,
+        params: [manifestDigest, String(i).padStart(64, "b"), createdAt],
+      });
+    }
+    await db.batch(inserts);
+
+    let allCalls = 0;
+    const sqlSeen: string[] = [];
+    const trackedDb: typeof db = {
+      ...db,
+      async all(sql, params) {
+        allCalls += 1;
+        sqlSeen.push(sql);
+
+        return db.all(sql, params);
+      },
+    };
+
+    await expect(
+      listUnreferencedBlobsByManifests(trackedDb, "so1ve", "bulk-cache", []),
+    ).resolves.toEqual([]);
+    expect(allCalls).toBe(0);
+
+    const matched = await listUnreferencedBlobsByManifests(
+      trackedDb,
+      "so1ve",
+      "bulk-cache",
+      digests,
+    );
+
+    expect(matched).toHaveLength(120);
+    expect(allCalls).toBe(1);
+    expect(sqlSeen[0]).toContain("json_each");
+
+    const now = unixNow();
+    for (const [overrides, pattern] of [
+      [{ nbf: now + 300 }, /not yet valid/],
+      [{ exp: Number.NaN }, /expired/],
+      [{ repository_owner_id: "0" }, /invalid repository_owner_id/],
+      [{ repository: "/repo" }, /invalid OIDC repository claim/],
+      [{ ref: "refs/pull/0/merge" }, /invalid pull request ref/],
+      [{ ref: "refs/pull/01/merge" }, /invalid pull request ref/],
+    ] as const) {
+      const token = await signJwt(rsa.privateKey, {
+        iss: testEnv.GITHUB_OIDC_ISSUER,
+        aud: "https://cache.so1ve.dev",
+        exp: now + 300,
+        repository_owner_id: "58381667",
+        repository: "so1ve/latchshot",
+        ref: "refs/heads/main",
+        event_name: "push",
+        ...overrides,
+      });
+
+      await expect(
+        verifyOidcToken(
+          testEnv.GITHUB_OIDC_ISSUER!,
+          "https://cache.so1ve.dev",
+          token,
+        ),
+      ).rejects.toThrow(pattern);
+    }
+
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let deleteStep = 0;
+    let requestCount = 0;
+    const pkg = openGhcrPackage(
+      testEnv.GITHUB_API_URL!,
+      "so1ve",
+      "user",
+      "tok",
+      "edge-cache",
+      () => {
+        requestCount += 1;
+      },
+    );
+
+    vi.stubGlobal("fetch", async () =>
+      Response.json(
+        { message: "Forbidden to delete public package version" },
+        { status: 403 },
+      ),
+    );
+    const publicPermDenied = await pkg.deleteVersion(
+      1,
+      `sha256:${"1".repeat(64)}`,
+    );
+
+    expect(publicPermDenied.outcome.kind).toBe("denied");
+
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response("rate limited", { status: 429 }),
+    );
+    const rateLimited = await pkg.deleteVersion(2, `sha256:${"2".repeat(64)}`);
+
+    expect(rateLimited.outcome.kind).toBe("denied");
+
+    requestCount = 0;
+    vi.stubGlobal("fetch", async () => {
+      deleteStep += 1;
+      if (deleteStep === 1) {
+        return Response.json(
+          {
+            message:
+              "You cannot delete the last version of a package. You must delete the package instead.",
+          },
+          { status: 400 },
+        );
+      }
+
+      throw new Error("socket closed on package delete");
+    });
+
+    await expect(
+      pkg.deleteVersion(3, `sha256:${"3".repeat(64)}`),
+    ).rejects.toThrow("socket closed on package delete");
+    expect(requestCount).toBe(2);
+
+    vi.stubGlobal("fetch", baseFetch);
+  });
+
+  it("handles GC cursor cleanup, same-second scan deferral, token budget guard, and aborted-package orphan skip", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    const now = unixNow();
+
+    // Token budget guard skips minting installation token when only unknown-version blobs exist
+    let installTokenCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(new Request(input, init).url);
+        if (/^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+          installTokenCalls += 1;
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+    await db.run(
+      `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+       VALUES ('so1ve', 'cursor-pkg', ?1, ?2, 16, ?3)`,
+      [`sha256:${"1".repeat(64)}`, "1".repeat(64), now],
+    );
+    await saveGcPackageCursor(db, "so1ve", "stale-pkg", 200, now - 60);
+    await saveGcPackageCursor(db, "so1ve", "cursor-pkg", 100, now);
+
+    testEnv.GC_MAX_SUBREQUESTS = "3";
+    const skippedBudget = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(skippedBudget.blobs_skipped).toBe(1);
+    expect(installTokenCalls).toBe(0);
+
+    // Resumed scan defers same-second blobs and deletes stale cursor when !hasMore
+    store.versions.set("so1ve/cursor-pkg", []);
+    testEnv.GC_MAX_SUBREQUESTS = "10";
+    const deferred = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(deferred.blobs_deleted).toBe(0);
+    expect(deferred.blobs_skipped).toBe(1);
+    await expect(
+      db.first("SELECT * FROM gc_package_cursors WHERE ghcr_package = ?1", [
+        "stale-pkg",
+      ]),
+    ).resolves.toBeNull();
+    await expect(listUnreferencedBlobs(db, "so1ve")).resolves.toHaveLength(1);
+
+    // Single-blob package aborted on 403 is skipped during orphan sweep even with blobs_skipped === 0
+    await db.run("DELETE FROM blobs");
+    await db.run("DELETE FROM gc_package_cursors");
+    const mainJwt = await issueOidcJwt({ repository: "so1ve/single-abort" });
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/single-abort-cache",
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-live",
+      "live-nar",
+    );
+    const abortDigest = `sha256:${"9".repeat(64)}`;
+    await db.run(
+      `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, ghcr_version_id, created_at)
+       VALUES ('so1ve', 'single-abort-cache', ?1, ?2, 16, 7777, ?3)`,
+      [abortDigest, "9".repeat(64), now - 60],
+    );
+    const versionsListUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        if (
+          req.method.toUpperCase() === "DELETE" &&
+          url.pathname.includes("/single-abort-cache/versions/7777")
+        ) {
+          return Response.json({ message: "forbidden" }, { status: 403 });
+        }
+        if (url.pathname.endsWith("/versions")) {
+          versionsListUrls.push(url.pathname);
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const abortedReport = await (
+      await callAdmin("/api/v1/admin/gc", "POST")
+    ).json<GcReport>();
+
+    expect(abortedReport.blob_errors).toBe(1);
+    expect(abortedReport.blobs_skipped).toBe(0);
+    expect(versionsListUrls).toEqual([]);
+  });
+
+  it("enforces Wave 1 route, cache, upload, webhook, UI header, and purge contracts", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const baseFetch = createMockFetch(rsa.jwk, store);
+
+    // PR params reject leading zeros and invalid repo segments
+    for (const badPath of [
+      "/pr/so1ve/latchshot/07/nix-cache-info",
+      "/pr/so1ve/bad:repo/7/nix-cache-info",
+      "/pr/so1ve/%2e%2e/7/nix-cache-info",
+    ]) {
+      expect((await callWorker(badPath)).status).toBe(404);
+    }
+
+    expect(
+      (await callAdmin("/api/v1/admin/prs/so1ve/latchshot/07", "DELETE"))
+        .status,
+    ).toBe(400);
+
+    // Dashboard security headers, Pragma bypass, and paths API headers
+    const dashRes = await callWorker("/");
+
+    expect(dashRes.headers.get("content-security-policy")).toContain(
+      "default-src 'self'",
+    );
+    expect(dashRes.headers.get("x-frame-options")).toBe("DENY");
+    expect(dashRes.headers.get("referrer-policy")).toBe("same-origin");
+    expect(dashRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const mainJwt = await issueOidcJwt({});
+    const mainHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const { blobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      `/nix/store/${mainHash}-headers`,
+      "headers-nar",
+    );
+    const pragmaRes = await callWorker("/", {
+      headers: { Pragma: "no-cache" },
+    });
+
+    await expect(pragmaRes.text()).resolves.toContain("headers");
+
+    for (const accept of ["application/json", "text/html"]) {
+      const pathsRes = await callWorker("/api/v1/public/paths", {
+        headers: { Accept: accept },
+      });
+
+      expect(pathsRes.status).toBe(200);
+      expect(pathsRes.headers.get("cache-control")).toBe("no-store");
+      expect(pathsRes.headers.get("vary")).toBe("Accept");
+      expect(pathsRes.headers.get("x-content-type-options")).toBe("nosniff");
+    }
+
+    // Uppercase SHA-256 hex returns no-store; failed redirect leaves last_accessed_at unchanged
+    await db.run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
+      [mainHash],
+    );
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        if (
+          new URL(req.url).pathname.includes("/v2/so1ve/latchshot-cache/blobs/")
+        ) {
+          return new Response("missing upstream", { status: 404 });
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+    const failedNar = await callWorker(`/nar/${blobHex.toUpperCase()}.nar.zst`);
+
+    expect(failedNar.status).toBe(500);
+    await expect(
+      db.first<{ last_accessed_at: number }>(
+        "SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1",
+        [mainHash],
+      ),
+    ).resolves.toEqual({ last_accessed_at: 100 });
+
+    vi.stubGlobal("fetch", baseFetch);
+    const upperNar = await callWorker(`/nar/${blobHex.toUpperCase()}.nar.zst`);
+
+    expect(upperNar.status).toBe(302);
+    expect(upperNar.headers.get("cache-control")).toBe("no-store");
+
+    // Exact throttle boundary skips DB touch
+    const exactNow = unixNow();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(exactNow * 1000);
+    try {
+      await db.run(
+        "UPDATE store_paths SET last_accessed_at = ?1 WHERE store_hash = ?2",
+        [exactNow - 60, mainHash],
+      );
+      const boundaryRes = await callWorker(`/${mainHash}.narinfo`, undefined, {
+        ...testEnv,
+        MAIN_NARINFO_MAX_AGE: "0",
+        TOUCH_THROTTLE_SECONDS: "60",
+      });
+
+      expect(boundaryRes.status).toBe(200);
+      expect(boundaryRes.headers.get("cache-control")).toBe(
+        "public, max-age=0",
+      );
+      await expect(
+        db.first<{ last_accessed_at: number }>(
+          "SELECT last_accessed_at FROM store_paths WHERE store_hash = ?1",
+          [mainHash],
+        ),
+      ).resolves.toEqual({ last_accessed_at: exactNow - 60 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Admin delete purges the canonical narinfo edge cache key
+    expect((await callWorker(`/${mainHash}.narinfo`)).status).toBe(200);
+    expect(
+      (await callAdmin(`/api/v1/admin/paths?hash=${mainHash}`, "DELETE"))
+        .status,
+    ).toBe(200);
+    expect((await callWorker(`/${mainHash}.narinfo`)).status).toBe(404);
+
+    // Upload plan/commit auth order, JSON validation, deriver check, and manifest dedup
+    const unauthBadJson = await callWorker("/api/v1/uploads/plan", {
+      method: "POST",
+      body: "{bad",
+    });
+
+    expect(unauthBadJson.status).toBe(401);
+
+    const badRoot = await callWorker("/api/v1/uploads/plan", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${mainJwt}`,
+        "Content-Type": "application/json",
+      },
+      body: "[]",
+    });
+
+    expect(badRoot.status).toBe(400);
+
+    const dupHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const dupPlan = await (
+      await callWorker("/api/v1/uploads/plan", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${mainJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          store_paths: [
+            `/nix/store/${dupHash}-dup`,
+            `/nix/store/${dupHash}-dup`,
+          ],
+        }),
+      })
+    ).json<PlanResponse>();
+
+    expect(dupPlan.missing).toEqual([dupHash]);
+
+    let manifestFetches = 0;
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          new URL(new Request(input, init).url).pathname.includes("/manifests/")
+        ) {
+          manifestFetches += 1;
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+    const sharedBytes = encoder.encode("shared-blob-nar");
+    const sharedNarHash = formatSha256NixBase32(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", sharedBytes)),
+    );
+    const sharedArtifact = await seedMockOciArtifact(
+      "so1ve/latchshot-cache",
+      sharedBytes,
+    );
+
+    const validCommitEntry = {
+      store_path: `/nix/store/${dupHash}-bad`,
+      nar_hash: sharedNarHash,
+      nar_size: sharedBytes.length,
+      file_hash: sharedArtifact.fileHash,
+      file_size: sharedBytes.length,
+      manifest_digest: sharedArtifact.manifestDigest,
+      blob_digest: sharedArtifact.blobHex,
+      references: [] as string[],
+    };
+    for (const patch of [
+      { nar_size: -1 },
+      { file_size: 1.5 },
+      { references: "not-an-array" },
+      { deriver: "foo.drv\nSig: injected" },
+    ]) {
+      const badCommit = await callWorker("/api/v1/uploads/commit", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${mainJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ entries: [{ ...validCommitEntry, ...patch }] }),
+      });
+
+      expect(badCommit.status).toBe(400);
+    }
+
+    expect(manifestFetches).toBe(0);
+
+    const dedupCommit = await callWorker("/api/v1/uploads/commit", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${mainJwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entries: [
+          {
+            ...validCommitEntry,
+            store_path: `/nix/store/${dupHash}-one`,
+            deriver: "unknown-deriver",
+          },
+          {
+            ...validCommitEntry,
+            store_path: "/nix/store/cccccccccccccccccccccccccccccccc-two",
+          },
+        ],
+      }),
+    });
+
+    expect(dedupCommit.status).toBe(200);
+    expect(manifestFetches).toBe(1);
+
+    // Confirm MAIN_NARINFO_MAX_AGE=0 skips stale edge cache entries
+    expect((await callWorker(`/${dupHash}.narinfo`)).status).toBe(200);
+
+    await db.run("DELETE FROM store_paths WHERE store_hash = ?1", [dupHash]);
+
+    expect(
+      (
+        await callWorker(`/${dupHash}.narinfo`, undefined, {
+          ...testEnv,
+          MAIN_NARINFO_MAX_AGE: "0",
+        })
+      ).status,
+    ).toBe(404);
+
+    // Webhook closed payload missing repository or pull_request returns 400
+    const invalidWebhookBody = JSON.stringify({ action: "closed" });
+    const badWebhook = await callWorker("/api/v1/webhooks/github", {
+      method: "POST",
+      headers: {
+        "X-GitHub-Event": "pull_request",
+        "X-Hub-Signature-256": await signWebhook(
+          "whsec_test",
+          invalidWebhookBody,
+        ),
+      },
+      body: invalidWebhookBody,
+    });
+
+    expect(badWebhook.status).toBe(400);
+  });
+
+  it("covers Wave 2 JWKS/token caching, edge-cache access touches, canonical purges, overview route, and GC guards", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    const now = unixNow();
+
+    // 1. JWKS caching, coalescing, unknown-kid refresh, and non-OK body cancel
+    const altRsa = await generateRsaPair();
+    const altJwk = { ...altRsa.jwk, kid: "test-kid-2" };
+    let jwksCalls = 0;
+    let returnAltKey = false;
+    let failJwksOnce = false;
+    let jwksBodyCancelled = false;
+    const jwksIssuer = `https://oidc-cache-${testOriginId}.mock`;
+    const jwt1 = await signJwt(rsa.privateKey, {
+      iss: jwksIssuer,
+      aud: "https://cache.so1ve.dev",
+      exp: now + 300,
+      repository_owner_id: "58381667",
+      repository: "so1ve/latchshot",
+      ref: "refs/heads/main",
+      event_name: "push",
+    });
+    const header2 = base64UrlEncode(
+      encoder.encode(
+        JSON.stringify({ alg: "RS256", typ: "JWT", kid: "test-kid-2" }),
+      ),
+    );
+    const payload2 = base64UrlEncode(
+      encoder.encode(
+        JSON.stringify({
+          iss: jwksIssuer,
+          aud: "https://cache.so1ve.dev",
+          exp: now + 300,
+          repository_owner_id: "58381667",
+          repository: "so1ve/latchshot",
+          ref: "refs/heads/main",
+          event_name: "push",
+        }),
+      ),
+    );
+    const sig2 = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        altRsa.privateKey,
+        encoder.encode(`${header2}.${payload2}`),
+      ),
+    );
+    const jwt2 = `${header2}.${payload2}.${base64UrlEncode(sig2)}`;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        if (url.origin === jwksIssuer && url.pathname === "/.well-known/jwks") {
+          jwksCalls += 1;
+          if (failJwksOnce) {
+            failJwksOnce = false;
+            const stream = new ReadableStream({
+              cancel() {
+                jwksBodyCancelled = true;
+              },
+            });
+
+            return new Response(stream, { status: 500 });
+          }
+
+          return Response.json({
+            keys: returnAltKey ? [rsa.jwk, altJwk] : [rsa.jwk],
+          });
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    await Promise.all([
+      verifyOidcToken(jwksIssuer, "https://cache.so1ve.dev", jwt1),
+      verifyOidcToken(jwksIssuer, "https://cache.so1ve.dev", jwt1),
+    ]);
+    await verifyOidcToken(jwksIssuer, "https://cache.so1ve.dev", jwt1);
+
+    expect(jwksCalls).toBe(1);
+
+    returnAltKey = true;
+    await verifyOidcToken(jwksIssuer, "https://cache.so1ve.dev", jwt2);
+
+    expect(jwksCalls).toBe(2);
+
+    const failIssuer = `https://oidc-fail-${testOriginId}.mock`;
+    const failJwt = await signJwt(rsa.privateKey, {
+      iss: failIssuer,
+      aud: "https://cache.so1ve.dev",
+      exp: now + 300,
+      repository_owner_id: "58381667",
+      repository: "so1ve/latchshot",
+      ref: "refs/heads/main",
+      event_name: "push",
+    });
+    vi.stubGlobal("fetch", async () => {
+      const stream = new ReadableStream({
+        cancel() {
+          jwksBodyCancelled = true;
+        },
+      });
+
+      return new Response(stream, { status: 502 });
+    });
+
+    await expect(
+      verifyOidcToken(failIssuer, "https://cache.so1ve.dev", failJwt),
+    ).rejects.toThrow(/502/);
+    expect(jwksBodyCancelled).toBeTruthy();
+
+    // 2. mintInstallationToken caching & coalescing
+    let installMints = 0;
+    const loadedConfig = await loadConfig(testEnv);
+    vi.stubGlobal("fetch", async () => {
+      installMints += 1;
+
+      return Response.json(
+        {
+          token: `ghs_tok_${installMints}`,
+          expires_at: new Date((unixNow() + 3600) * 1000).toISOString(),
+        },
+        { status: 201 },
+      );
+    });
+    const [tokA, tokB] = await Promise.all([
+      mintInstallationToken(
+        loadedConfig.githubApp!,
+        testEnv.GITHUB_API_URL!,
+        99,
+      ),
+      mintInstallationToken(
+        loadedConfig.githubApp!,
+        testEnv.GITHUB_API_URL!,
+        99,
+      ),
+    ]);
+
+    expect(tokA).toBe("ghs_tok_1");
+    expect(tokB).toBe("ghs_tok_1");
+    expect(installMints).toBe(1);
+
+    // 3. openGhcrPackage empty targetDigests short-circuit & retry on 429
+    let getAttempts = 0;
+    vi.stubGlobal("fetch", async () => {
+      getAttempts += 1;
+
+      return getAttempts === 1
+        ? new Response("slow down", {
+            status: 429,
+            headers: { "Retry-After": "0" },
+          })
+        : Response.json([]);
+    });
+    const ghcrPkg = openGhcrPackage(
+      testEnv.GITHUB_API_URL!,
+      "so1ve",
+      "user",
+      "tok",
+      "empty-cache",
+    );
+    const shortCircuited = await ghcrPkg.listVersions(1, new Set());
+
+    expect(shortCircuited.requestsUsed).toBe(0);
+    expect(getAttempts).toBe(0);
+
+    await ghcrPkg.listPage(1);
+
+    expect(getAttempts).toBe(2);
+
+    // 4. GET /api/v1/public/overview contract
+    vi.stubGlobal("fetch", baseFetch);
+    const overviewRes = await callWorker("/api/v1/public/overview");
+
+    expect(overviewRes.status).toBe(200);
+    expect(overviewRes.headers.get("cache-control")).toBe("no-store");
+    expect(overviewRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const overview = await overviewRes.json<{
+      summary_html: string;
+      prs_html: string;
+      owners_html: string;
+      scopes_html: string;
+    }>();
+
+    expect(typeof overview.summary_html).toBe("string");
+    expect(typeof overview.prs_html).toBe("string");
+    expect(typeof overview.owners_html).toBe("string");
+    expect(typeof overview.scopes_html).toBe("string");
+
+    // 5. Edge-cache hit strips x-firn-access, triggers touch when stale, and keeps metadata if touch fails
+    const mainJwt = await issueOidcJwt({});
+    const touchHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const { blobHex } = await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      `/nix/store/${touchHash}-touch`,
+      "touch-payload",
+    );
+    const freshHit = await callWorker(`/${touchHash}.narinfo`);
+
+    expect(freshHit.status).toBe(200);
+    expect(freshHit.headers.get("x-firn-access")).toBeNull();
+
+    const cacheKey = new Request(
+      `https://cache.so1ve.dev/${touchHash}.narinfo`,
+    );
+    const cachedCopy = await caches.default.match(cacheKey);
+    const cachedMeta = cachedCopy?.headers.get("x-firn-access");
+
+    expect(cachedMeta).toMatch(/^\d+:\d+:\d+$/);
+
+    const [idStr, , expStr] = cachedMeta!.split(":");
+    const staleNow = unixNow();
+    await caches.default.put(
+      cacheKey,
+      new Response(await cachedCopy!.text(), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/x-nix-narinfo",
+          "Cache-Control": "public, max-age=3600",
+          "x-firn-access": `${idStr}:${staleNow - 600}:${expStr}`,
+        },
+      }),
+    );
+    const staleRes = await callWorker(`/${touchHash}.narinfo`, undefined, {
+      ...testEnv,
+      TOUCH_THROTTLE_SECONDS: "60",
+    });
+
+    expect(staleRes.status).toBe(200);
+    expect(staleRes.headers.get("x-firn-access")).toBeNull();
+
+    const refreshedCopy = await caches.default.match(cacheKey);
+    const refreshedTs = Number(
+      refreshedCopy?.headers.get("x-firn-access")?.split(":")[1],
+    );
+
+    expect(refreshedTs).toBeGreaterThanOrEqual(staleNow);
+
+    // 6. Canonical PUBLIC_BASE_URL cache invalidation across alt host, and zero deletes on new insert
+    const deletedKeys: string[] = [];
+    const origDelete = caches.default.delete.bind(caches.default);
+    const deleteSpy = vi
+      .spyOn(caches.default, "delete")
+      .mockImplementation((req) => {
+        deletedKeys.push(req instanceof Request ? req.url : String(req));
+
+        return origDelete(req);
+      });
+    try {
+      await uploadAndCommit(
+        mainJwt,
+        "so1ve/latchshot-cache",
+        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fresh-insert",
+        "fresh-insert-payload",
+      );
+
+      expect(deletedKeys).toEqual([]);
+
+      const delRes = await callWorker(
+        new Request(
+          "https://alt.cache.local/api/v1/admin/paths?q=fresh-insert",
+          {
+            method: "DELETE",
+            headers: { Authorization: "Bearer admin-secret-token" },
+          },
+        ),
+      );
+
+      expect(delRes.status).toBe(200);
+      expect(deletedKeys).toEqual([
+        "https://cache.so1ve.dev/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.narinfo",
+      ]);
+
+      deletedKeys.length = 0;
+      const prJwt = await issueOidcJwt({
+        ref: "refs/pull/44/merge",
+        event_name: "pull_request",
+      });
+      await uploadAndCommit(
+        prJwt,
+        "so1ve/latchshot-cache",
+        "/nix/store/cccccccccccccccccccccccccccccccc-pr-purge",
+        "pr-purge-payload",
+      );
+      const whBody = JSON.stringify({
+        action: "closed",
+        repository: { name: "latchshot", owner: { id: 58_381_667 } },
+        pull_request: { number: 44 },
+      });
+      const whRes = await callWorker(
+        new Request("https://alt.cache.local/api/v1/webhooks/github", {
+          method: "POST",
+          headers: {
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": await signWebhook("whsec_test", whBody),
+          },
+          body: whBody,
+        }),
+      );
+
+      expect(whRes.status).toBe(204);
+      expect(deletedKeys).toEqual([
+        "https://cache.so1ve.dev/pr/so1ve/latchshot/44/cccccccccccccccccccccccccccccccc.narinfo",
+      ]);
+    } finally {
+      deleteSpy.mockRestore();
+    }
+
+    // 7. serveNar retries once with forceRefresh on 401 from resolveBlobRedirect
+    let blobGetAttempts = 0;
+    let authTokenRefreshes = 0;
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname.includes("/v2/so1ve/latchshot-cache/blobs/")) {
+          blobGetAttempts += 1;
+
+          return blobGetAttempts === 1
+            ? new Response("expired", { status: 401 })
+            : new Response(null, {
+                status: 307,
+                headers: { Location: "https://cdn.example/retried" },
+              });
+        }
+        if (url.pathname === "/token") {
+          authTokenRefreshes += 1;
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+    const retriedNar = await callWorker(`/nar/${blobHex}.nar.zst`);
+
+    expect(retriedNar.status).toBe(302);
+    expect(blobGetAttempts).toBe(2);
+    expect(authTokenRefreshes).toBeGreaterThanOrEqual(1);
+
+    // 8. runGc skips unconfirmed not_found deletion without budget for exists(), and survives evictExpiredPrScopes error
+    await db.run("DELETE FROM store_paths");
+    await db.run("DELETE FROM blobs");
+    await db.run("DELETE FROM pr_scopes");
+    await db.run(
+      `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, ghcr_version_id, created_at)
+       VALUES ('so1ve', 'nf-pkg', ?1, ?2, 16, 8888, ?3)`,
+      [`sha256:${"7".repeat(64)}`, "7".repeat(64), now - 60],
+    );
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        if (req.method.toUpperCase() === "DELETE") {
+          return new URL(req.url).pathname.includes("/versions/")
+            ? Response.json(
+                {
+                  message:
+                    "You cannot delete the last version of a package. You must delete the package instead.",
+                },
+                { status: 400 },
+              )
+            : new Response("not found", { status: 404 });
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+    const nfConfig = await loadConfig({
+      ...testEnv,
+      GC_MAX_SUBREQUESTS: "2",
+      GITHUB_PACKAGES_TOKEN: "ghp_direct",
+    });
+    const nfReport = await runGc(db, nfConfig, false);
+
+    expect(nfReport.blobs_deleted).toBe(0);
+    expect(nfReport.blobs_skipped).toBe(1);
+    await expect(listUnreferencedBlobs(db, "so1ve")).resolves.toHaveLength(1);
+
+    let throwPrEvict = true;
+    const resilientDb: typeof db = {
+      ...db,
+      async batch(stmts) {
+        if (throwPrEvict && stmts.some((s) => s.sql.includes("pr_scopes"))) {
+          throwPrEvict = false;
+
+          throw new Error("simulated pr eviction failure");
+        }
+
+        return db.batch(stmts);
+      },
+    };
+    const errReport = await runGc(resilientDb, nfConfig, false);
+
+    expect(errReport.blob_errors).toBe(0);
+  });
+
+  it("invalidates edge-cached narinfos on manual and scheduled GC evictions", async () => {
+    const db = d1Adapter(testEnv.DB);
+    const mainJwt = await issueOidcJwt({});
+    const prJwt = await issueOidcJwt({
+      ref: "refs/pull/77/merge",
+      event_name: "pull_request",
+    });
+    const staleTs = unixNow() - 20 * 86_400;
+
+    async function seedCachedPair(
+      mainHash: string,
+      prHash: string,
+      label: string,
+    ) {
+      await uploadAndCommit(
+        mainJwt,
+        "so1ve/latchshot-cache",
+        `/nix/store/${mainHash}-${label}-main`,
+        `${label}-main-nar`,
+      );
+      await uploadAndCommit(
+        prJwt,
+        "so1ve/latchshot-cache",
+        `/nix/store/${prHash}-${label}-pr`,
+        `${label}-pr-nar`,
+      );
+
+      expect((await callWorker(`/${mainHash}.narinfo`)).status).toBe(200);
+      expect(
+        (await callWorker(`/pr/so1ve/latchshot/77/${prHash}.narinfo`)).status,
+      ).toBe(200);
+
+      await db.run(
+        "UPDATE store_paths SET last_accessed_at = ?1 WHERE store_hash = ?2",
+        [staleTs, mainHash],
+      );
+      await db.run("UPDATE pr_scopes SET updated_at = ?1", [staleTs]);
+    }
+
+    // Scheduled GC runs first so maintenanceIntervalSeconds does not skip main-LRU
+    const schedMainHash = "11111111111111111111111111111111";
+    const schedPrHash = "22222222222222222222222222222222";
+    await seedCachedPair(schedMainHash, schedPrHash, "sched");
+
+    const ctx = createExecutionContext();
+    worker.scheduled({} as ScheduledController, testEnv, ctx);
+    await waitOnExecutionContext(ctx);
+
+    expect((await callWorker(`/${schedMainHash}.narinfo`)).status).toBe(404);
+    expect(
+      (await callWorker(`/pr/so1ve/latchshot/77/${schedPrHash}.narinfo`))
+        .status,
+    ).toBe(404);
+
+    // Manual GC evicts and purges both main and PR narinfos immediately
+    const manualMainHash = "33333333333333333333333333333333";
+    const manualPrHash = "44444444444444444444444444444444";
+    await seedCachedPair(manualMainHash, manualPrHash, "manual");
+
+    const gcRes = await callAdmin("/api/v1/admin/gc", "POST");
+
+    expect(gcRes.status).toBe(200);
+    expect((await callWorker(`/${manualMainHash}.narinfo`)).status).toBe(404);
+    expect(
+      (await callWorker(`/pr/so1ve/latchshot/77/${manualPrHash}.narinfo`))
+        .status,
+    ).toBe(404);
   });
 });

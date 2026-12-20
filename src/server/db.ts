@@ -11,7 +11,19 @@ import type { LoadedOwner } from "./config.ts";
 export const TOUCH_THROTTLE_SECONDS = 86_400;
 
 const SQL_BIND_CHUNK = 80;
-const PR_SCOPE_EXPR = "'pr:' || owner_id || ':' || repo || ':' || pr_number";
+const COMMIT_BATCH_SIZE = 40;
+const EVICT_PAGE_SIZE = 1000;
+const JSON_EACH_CHUNK = 5000;
+const prScopeExpr = (prefix = "") =>
+  `'pr:' || ${prefix}owner_id || ':' || ${prefix}repo || ':' || ${prefix}pr_number`;
+const PR_SCOPE_EXPR = prScopeExpr();
+const UNREFERENCED_MANIFESTS_SELECT = `SELECT id, manifest_digest AS manifestDigest
+  FROM blobs
+  WHERE owner_id = ?1
+    AND ghcr_package = ?2
+    AND ref_count = 0
+    AND gc_blocked = 0
+    AND ghcr_version_id IS NULL`;
 const BLOB_SELECT =
   "b.id, b.owner_id AS ownerId, b.ghcr_package AS ghcrPackage, b.manifest_digest AS manifestDigest, b.blob_digest AS blobDigest, b.ghcr_version_id AS ghcrVersionId";
 
@@ -19,9 +31,19 @@ export type SqlParam = string | number | null;
 export interface SqlStatement {
   sql: string;
   params?: readonly SqlParam[];
+  wantRows?: boolean;
 }
 export interface SqlRunResult {
   changes: number;
+  rows?: Record<string, unknown>[];
+}
+export interface StorePathKey {
+  scope: string;
+  storeHash: string;
+}
+export interface CommitResult {
+  committed: number;
+  overwritten: StorePathKey[];
 }
 
 export interface SqlDatabase {
@@ -65,9 +87,12 @@ export function d1Adapter(db: D1Queryable): SqlDatabase {
         statements.map((s) => prepare(s.sql, s.params)),
       );
 
-      return results.map((res) => ({
+      return results.map((res, i) => ({
         changes:
           res.results.length > 0 ? res.results.length : (res.meta.changes ?? 0),
+        ...(statements[i]?.wantRows
+          ? { rows: res.results as Record<string, unknown>[] }
+          : {}),
       }));
     },
   };
@@ -80,6 +105,10 @@ export interface BlobRecord {
   manifestDigest: string;
   blobDigest: string;
   ghcrVersionId: number | null;
+}
+
+export interface UnreferencedBlobRecord extends BlobRecord {
+  createdAt: number;
 }
 
 export interface StoredNarInfo {
@@ -126,6 +155,11 @@ export interface GcScheduleState {
   lastOrphanSweepAt: number;
 }
 
+export interface GcPackageCursor {
+  nextOffset: number;
+  scanStartedAt: number;
+}
+
 const bindChunk = (db: SqlDatabase): number =>
   db.maxBindParams ?? SQL_BIND_CHUNK;
 
@@ -169,107 +203,138 @@ export async function commitEntries(
   db: SqlDatabase,
   records: readonly CommitRecord[],
   touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
-): Promise<number> {
+): Promise<CommitResult> {
   if (records.length === 0) {
-    return 0;
+    return { committed: 0, overwritten: [] };
   }
 
-  const blobUpserts = new Map<string, SqlStatement>();
-  const pathUpserts: SqlStatement[] = [];
-  const prUpserts = new Map<string, SqlStatement>();
-
-  for (const r of records) {
-    blobUpserts.set(`${r.ownerId}\0${r.ghcrPackage}\0${r.blobDigest}`, {
-      sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(owner_id, ghcr_package, blob_digest) DO UPDATE SET
-              manifest_digest = excluded.manifest_digest,
-              file_size = excluded.file_size,
-              ghcr_version_id = CASE
-                WHEN manifest_digest != excluded.manifest_digest THEN NULL
-                ELSE ghcr_version_id
-              END,
-              gc_blocked = 0,
-              gc_block_reason = NULL
-            WHERE manifest_digest != excluded.manifest_digest
-               OR file_size != excluded.file_size
-               OR gc_blocked != 0
-               OR gc_block_reason IS NOT NULL`,
-      params: [
-        r.ownerId,
-        r.ghcrPackage,
-        r.manifestDigest,
-        r.blobDigest,
-        r.fileSize,
-        r.now,
-      ],
-    });
-    pathUpserts.push({
-      sql: `INSERT INTO store_paths (
-              scope, store_hash, store_path, nar_hash, nar_size,
-              file_hash, blob_id, deriver, references_json, signature,
-              created_at, last_accessed_at
-            ) VALUES (
-              ?1, ?2, ?3, ?4, ?5, ?6,
-              (SELECT id FROM blobs WHERE owner_id = ?7 AND ghcr_package = ?8 AND blob_digest = ?9),
-              ?10, ?11, ?12, ?13, ?13
-            )
-            ON CONFLICT(scope, store_hash) DO UPDATE SET
-              store_path = excluded.store_path,
-              nar_hash = excluded.nar_hash,
-              nar_size = excluded.nar_size,
-              file_hash = excluded.file_hash,
-              blob_id = excluded.blob_id,
-              deriver = excluded.deriver,
-              references_json = excluded.references_json,
-              signature = excluded.signature,
-              last_accessed_at = excluded.last_accessed_at
-            WHERE store_path != excluded.store_path
-               OR nar_hash != excluded.nar_hash
-               OR nar_size != excluded.nar_size
-               OR file_hash != excluded.file_hash
-               OR blob_id != excluded.blob_id
-               OR deriver IS NOT excluded.deriver
-               OR references_json != excluded.references_json
-               OR signature != excluded.signature
-               OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?14)`,
-      params: [
-        r.scope,
-        r.storeHash,
-        r.storePath,
-        r.narHash,
-        r.narSize,
-        r.fileHash,
-        r.ownerId,
-        r.ghcrPackage,
-        r.blobDigest,
-        r.deriver,
-        JSON.stringify(r.references),
-        r.signature,
-        r.now,
-        touchThrottleSeconds,
-      ],
-    });
-
-    if (r.prInfo) {
-      prUpserts.set(r.scope, {
-        sql: `INSERT INTO pr_scopes (owner_id, repo, pr_number, updated_at)
-              VALUES (?1, ?2, ?3, ?4)
-              ON CONFLICT(owner_id, repo, pr_number) DO UPDATE SET
-                updated_at = excluded.updated_at
-              WHERE updated_at < excluded.updated_at`,
-        params: [r.ownerId, r.prInfo.repo, r.prInfo.number, r.now],
-      });
+  const overwritten: StorePathKey[] = [];
+  const seenOverwritten = new Set<string>();
+  for (const recordChunk of chunks(records, COMMIT_BATCH_SIZE)) {
+    const hashesByScope = new Map<string, Set<string>>();
+    for (const r of recordChunk) {
+      let hashes = hashesByScope.get(r.scope);
+      if (!hashes) {
+        hashes = new Set();
+        hashesByScope.set(r.scope, hashes);
+      }
+      hashes.add(r.storeHash);
     }
+
+    for (const [scope, hashSet] of hashesByScope) {
+      for (const hashChunk of chunks([...hashSet], bindChunk(db))) {
+        const existingRows = await db.all<{ storeHash: string }>(
+          `SELECT store_hash AS storeHash FROM store_paths
+           WHERE scope = ?1 AND store_hash IN (${placeholders(hashChunk.length, 2)})`,
+          [scope, ...hashChunk],
+        );
+        for (const row of existingRows) {
+          const key = `${scope}\0${row.storeHash}`;
+          if (!seenOverwritten.has(key)) {
+            seenOverwritten.add(key);
+            overwritten.push({ scope, storeHash: row.storeHash });
+          }
+        }
+      }
+    }
+
+    const blobUpserts = new Map<string, SqlStatement>();
+    const pathUpserts: SqlStatement[] = [];
+    const prUpserts = new Map<string, SqlStatement>();
+
+    for (const r of recordChunk) {
+      blobUpserts.set(`${r.ownerId}\0${r.ghcrPackage}\0${r.blobDigest}`, {
+        sql: `INSERT INTO blobs (owner_id, ghcr_package, manifest_digest, blob_digest, file_size, created_at)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+              ON CONFLICT(owner_id, ghcr_package, blob_digest) DO UPDATE SET
+                manifest_digest = excluded.manifest_digest,
+                file_size = excluded.file_size,
+                ghcr_version_id = CASE
+                  WHEN manifest_digest != excluded.manifest_digest THEN NULL
+                  ELSE ghcr_version_id
+                END,
+                gc_blocked = 0,
+                gc_block_reason = NULL
+              WHERE manifest_digest != excluded.manifest_digest
+                 OR file_size != excluded.file_size
+                 OR gc_blocked != 0
+                 OR gc_block_reason IS NOT NULL`,
+        params: [
+          r.ownerId,
+          r.ghcrPackage,
+          r.manifestDigest,
+          r.blobDigest,
+          r.fileSize,
+          r.now,
+        ],
+      });
+      pathUpserts.push({
+        sql: `INSERT INTO store_paths (
+                scope, store_hash, store_path, nar_hash, nar_size,
+                file_hash, blob_id, deriver, references_json, signature,
+                created_at, last_accessed_at
+              ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                (SELECT id FROM blobs WHERE owner_id = ?7 AND ghcr_package = ?8 AND blob_digest = ?9),
+                ?10, ?11, ?12, ?13, ?13
+              )
+              ON CONFLICT(scope, store_hash) DO UPDATE SET
+                store_path = excluded.store_path,
+                nar_hash = excluded.nar_hash,
+                nar_size = excluded.nar_size,
+                file_hash = excluded.file_hash,
+                blob_id = excluded.blob_id,
+                deriver = excluded.deriver,
+                references_json = excluded.references_json,
+                signature = excluded.signature,
+                last_accessed_at = excluded.last_accessed_at
+              WHERE store_path != excluded.store_path
+                 OR nar_hash != excluded.nar_hash
+                 OR nar_size != excluded.nar_size
+                 OR file_hash != excluded.file_hash
+                 OR blob_id != excluded.blob_id
+                 OR deriver IS NOT excluded.deriver
+                 OR references_json != excluded.references_json
+                 OR signature != excluded.signature
+                 OR last_accessed_at <= excluded.last_accessed_at - MAX(1, ?14)`,
+        params: [
+          r.scope,
+          r.storeHash,
+          r.storePath,
+          r.narHash,
+          r.narSize,
+          r.fileHash,
+          r.ownerId,
+          r.ghcrPackage,
+          r.blobDigest,
+          r.deriver,
+          JSON.stringify(r.references),
+          r.signature,
+          r.now,
+          touchThrottleSeconds,
+        ],
+      });
+
+      if (r.prInfo) {
+        prUpserts.set(r.scope, {
+          sql: `INSERT INTO pr_scopes (owner_id, repo, pr_number, updated_at)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(owner_id, repo, pr_number) DO UPDATE SET
+                  updated_at = excluded.updated_at
+                WHERE updated_at < excluded.updated_at`,
+          params: [r.ownerId, r.prInfo.repo, r.prInfo.number, r.now],
+        });
+      }
+    }
+
+    await db.batch([
+      ...blobUpserts.values(),
+      ...pathUpserts,
+      ...prUpserts.values(),
+    ]);
   }
 
-  await db.batch([
-    ...blobUpserts.values(),
-    ...pathUpserts,
-    ...prUpserts.values(),
-  ]);
-
-  return records.length;
+  return { committed: records.length, overwritten };
 }
 
 export async function getNarInfo(
@@ -350,11 +415,12 @@ export async function deletePrScope(
   ownerId: string,
   repo: string,
   prNumber: number,
-): Promise<number> {
+): Promise<StorePathKey[]> {
   const [pathsRes] = await db.batch([
     {
-      sql: "DELETE FROM store_paths WHERE scope = ?1 RETURNING 1",
+      sql: "DELETE FROM store_paths WHERE scope = ?1 RETURNING scope, store_hash AS storeHash",
       params: [prScope(ownerId, repo, prNumber)],
+      wantRows: true,
     },
     {
       sql: "DELETE FROM pr_scopes WHERE owner_id = ?1 AND repo = ?2 AND pr_number = ?3",
@@ -362,13 +428,14 @@ export async function deletePrScope(
     },
   ]);
 
-  return pathsRes?.changes ?? 0;
+  return (pathsRes?.rows as StorePathKey[] | undefined) ?? [];
 }
 
 export async function evictExpiredPrScopes(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
+  onEvicted?: (keys: StorePathKey[]) => void | Promise<void>,
 ): Promise<number> {
   const hasExpired = await db.first<{ found: number }>(
     "SELECT 1 AS found FROM pr_scopes WHERE updated_at < ?1 LIMIT 1",
@@ -388,16 +455,21 @@ export async function evictExpiredPrScopes(
     return row?.count ?? 0;
   }
 
+  const wantRows = Boolean(onEvicted);
   const [pathsRes] = await db.batch([
     {
-      sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING 1`,
+      sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
       params: [cutoffTs],
+      wantRows,
     },
     {
       sql: "DELETE FROM pr_scopes WHERE updated_at < ?1",
       params: [cutoffTs],
     },
   ]);
+  if (onEvicted && pathsRes?.rows?.length) {
+    await onEvicted(pathsRes.rows as unknown as StorePathKey[]);
+  }
 
   return pathsRes?.changes ?? 0;
 }
@@ -406,6 +478,7 @@ export async function evictStaleMainPaths(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
+  onEvicted?: (keys: StorePathKey[]) => void | Promise<void>,
 ): Promise<number> {
   const hasStale = await db.first<{ found: number }>(
     "SELECT 1 AS found FROM store_paths WHERE scope = 'main' AND last_accessed_at < ?1 LIMIT 1",
@@ -415,21 +488,58 @@ export async function evictStaleMainPaths(
     return 0;
   }
 
-  const rows = await db.all<{
+  const epochRow = await db.first<{ commitEpoch: number }>(
+    "SELECT commit_epoch AS commitEpoch FROM cache_stats WHERE id = 1",
+  );
+  const commitEpoch = epochRow?.commitEpoch ?? 0;
+
+  const nodes: {
+    id: number;
+    basename: string;
+    lastAccessedAt: number;
+    references: string[];
+  }[] = [];
+  interface MainPathRow {
     id: number;
     store_path: string;
     last_accessed_at: number;
     references_json: string;
-  }>(
-    "SELECT id, store_path, last_accessed_at, references_json FROM store_paths WHERE scope = 'main'",
-  );
-
-  const nodes = rows.map((row) => ({
-    id: row.id,
-    basename: storePathBasename(row.store_path),
-    lastAccessedAt: row.last_accessed_at,
-    references: JSON.parse(row.references_json) as string[],
-  }));
+  }
+  let lastAccessedCursor: number | null = null;
+  let lastIdCursor = 0;
+  for (;;) {
+    const page: MainPathRow[] = await db.all<MainPathRow>(
+      lastAccessedCursor === null
+        ? `SELECT id, store_path, last_accessed_at, references_json
+           FROM store_paths
+           WHERE scope = 'main'
+           ORDER BY last_accessed_at DESC, id DESC
+           LIMIT ?1`
+        : `SELECT id, store_path, last_accessed_at, references_json
+           FROM store_paths
+           WHERE scope = 'main'
+             AND (last_accessed_at < ?1 OR (last_accessed_at = ?1 AND id < ?2))
+           ORDER BY last_accessed_at DESC, id DESC
+           LIMIT ?3`,
+      lastAccessedCursor === null
+        ? [EVICT_PAGE_SIZE]
+        : [lastAccessedCursor, lastIdCursor, EVICT_PAGE_SIZE],
+    );
+    for (const row of page) {
+      nodes.push({
+        id: row.id,
+        basename: storePathBasename(row.store_path),
+        lastAccessedAt: row.last_accessed_at,
+        references: JSON.parse(row.references_json) as string[],
+      });
+    }
+    if (page.length < EVICT_PAGE_SIZE) {
+      break;
+    }
+    const tail = page.at(-1)!;
+    lastAccessedCursor = tail.last_accessed_at;
+    lastIdCursor = tail.id;
+  }
 
   const byBasename = new Map(nodes.map((node, i) => [node.basename, i]));
   const liveRoots: { idx: number; ts: number }[] = [];
@@ -439,26 +549,37 @@ export async function evictStaleMainPaths(
     }
   }
 
-  // Active PR overlays depend on main paths without duplicating them; pin their transitive main deps.
-  const activePrScopes = await db.all<{ scope: string }>(
-    `SELECT ${PR_SCOPE_EXPR} AS scope FROM pr_scopes`,
-  );
-  for (const scopeChunk of chunks(
-    activePrScopes.map((row) => row.scope),
-    bindChunk(db),
-  )) {
-    const prRows = await db.all<{ references_json: string }>(
-      `SELECT references_json FROM store_paths WHERE scope IN (${placeholders(scopeChunk.length)})`,
-      scopeChunk,
+  // Active PR overlays depend on main paths without duplicating them; pin their transitive main deps
+  const pinnedPrRoots = new Set<number>();
+  let lastPrId = 0;
+  const joinedPrScopeExpr = prScopeExpr("ps.");
+  for (;;) {
+    const prRows = await db.all<{ id: number; references_json: string }>(
+      `SELECT sp.id, sp.references_json
+       FROM pr_scopes ps
+       JOIN store_paths sp ON sp.scope = ${joinedPrScopeExpr}
+       WHERE sp.id > ?1
+       ORDER BY sp.id
+       LIMIT ?2`,
+      [lastPrId, EVICT_PAGE_SIZE],
     );
     for (const prRow of prRows) {
       for (const ref of JSON.parse(prRow.references_json) as string[]) {
         const depIdx = byBasename.get(ref);
-        if (depIdx !== undefined) {
+        if (
+          depIdx !== undefined &&
+          nodes[depIdx].lastAccessedAt < cutoffTs &&
+          !pinnedPrRoots.has(depIdx)
+        ) {
+          pinnedPrRoots.add(depIdx);
           liveRoots.push({ idx: depIdx, ts: cutoffTs });
         }
       }
     }
+    if (prRows.length < EVICT_PAGE_SIZE) {
+      break;
+    }
+    lastPrId = prRows.at(-1)!.id;
   }
 
   liveRoots.sort((a, b) => b.ts - a.ts);
@@ -510,10 +631,16 @@ export async function evictStaleMainPaths(
     return victimIds.length;
   }
 
+  const wantRows = Boolean(onEvicted);
   const deleteStatements: SqlStatement[] = chunks(victimIds, bindChunk(db)).map(
     (chunk) => ({
-      sql: `DELETE FROM store_paths WHERE id IN (${placeholders(chunk.length)}) AND last_accessed_at < ?${chunk.length + 1} RETURNING 1`,
-      params: [...chunk, cutoffTs],
+      sql: `DELETE FROM store_paths
+            WHERE id IN (${placeholders(chunk.length)})
+              AND last_accessed_at < ?${chunk.length + 1}
+              AND (SELECT commit_epoch FROM cache_stats WHERE id = 1) = ?${chunk.length + 2}
+            RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
+      params: [...chunk, cutoffTs, commitEpoch],
+      wantRows,
     }),
   );
   const refreshStatements: SqlStatement[] = [];
@@ -527,32 +654,161 @@ export async function evictStaleMainPaths(
   }
 
   let removed = 0;
+  const evictedKeys: StorePathKey[] = [];
   for (const batch of chunks(deleteStatements)) {
     const results = await db.batch(batch);
     for (const res of results) {
       removed += res.changes;
+      if (onEvicted && res.rows?.length) {
+        evictedKeys.push(...(res.rows as unknown as StorePathKey[]));
+      }
     }
   }
   for (const batch of chunks(refreshStatements)) {
     await db.batch(batch);
   }
+  if (onEvicted && evictedKeys.length > 0) {
+    await onEvicted(evictedKeys);
+  }
 
   return removed;
+}
+
+export async function countUnreferencedBlobs(
+  db: SqlDatabase,
+  ownerId: string,
+): Promise<number> {
+  const row = await db.first<{ count: number }>(
+    `SELECT COUNT(*) AS count
+     FROM blobs
+     WHERE owner_id = ?1
+       AND ref_count = 0
+       AND gc_blocked = 0`,
+    [ownerId],
+  );
+
+  return row?.count ?? 0;
 }
 
 export const listUnreferencedBlobs = (
   db: SqlDatabase,
   ownerId: string,
   limit?: number,
-): Promise<BlobRecord[]> =>
-  db.all<BlobRecord>(
-    `SELECT ${BLOB_SELECT}
+): Promise<UnreferencedBlobRecord[]> =>
+  db.all<UnreferencedBlobRecord>(
+    `SELECT ${BLOB_SELECT}, b.created_at AS createdAt
      FROM blobs b
      WHERE b.owner_id = ?1
        AND b.ref_count = 0
-       AND b.gc_blocked = 0${limit === undefined ? "" : "\n     LIMIT ?2"}`,
+       AND b.gc_blocked = 0
+     ORDER BY (b.ghcr_version_id IS NULL) ASC, b.id DESC${limit === undefined ? "" : "\n     LIMIT ?2"}`,
     limit === undefined ? [ownerId] : [ownerId, limit],
   );
+
+export async function listUnreferencedBlobsByManifests(
+  db: SqlDatabase,
+  ownerId: string,
+  ghcrPackage: string,
+  digests: readonly string[],
+): Promise<{ id: number; manifestDigest: string }[]> {
+  if (digests.length === 0) {
+    return [];
+  }
+  if (digests.length <= bindChunk(db)) {
+    return db.all<{ id: number; manifestDigest: string }>(
+      `${UNREFERENCED_MANIFESTS_SELECT}
+         AND manifest_digest IN (${placeholders(digests.length, 3)})`,
+      [ownerId, ghcrPackage, ...digests],
+    );
+  }
+
+  // Use json_each for large digest sets to avoid hitting D1's per-invocation query cap
+  const matches: { id: number; manifestDigest: string }[] = [];
+  for (const chunk of chunks(digests, JSON_EACH_CHUNK)) {
+    const rows = await db.all<{ id: number; manifestDigest: string }>(
+      `${UNREFERENCED_MANIFESTS_SELECT}
+         AND manifest_digest IN (SELECT value FROM json_each(?3))`,
+      [ownerId, ghcrPackage, JSON.stringify(chunk)],
+    );
+    matches.push(...rows);
+  }
+
+  return matches;
+}
+
+export async function getOwnerGcPackageCursors(
+  db: SqlDatabase,
+  ownerId: string,
+): Promise<Map<string, GcPackageCursor>> {
+  const rows = await db.all<{
+    ghcrPackage: string;
+    nextOffset: number;
+    scanStartedAt: number;
+  }>(
+    `SELECT ghcr_package AS ghcrPackage,
+            next_offset AS nextOffset,
+            scan_started_at AS scanStartedAt
+     FROM gc_package_cursors
+     WHERE owner_id = ?1`,
+    [ownerId],
+  );
+
+  return new Map(
+    rows.map(({ ghcrPackage, nextOffset, scanStartedAt }) => [
+      ghcrPackage,
+      { nextOffset, scanStartedAt },
+    ]),
+  );
+}
+
+export async function saveGcPackageCursor(
+  db: SqlDatabase,
+  ownerId: string,
+  ghcrPackage: string,
+  nextOffset: number,
+  scanStartedAt: number,
+): Promise<void> {
+  await db.run(
+    `INSERT INTO gc_package_cursors (owner_id, ghcr_package, next_offset, scan_started_at)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(owner_id, ghcr_package) DO UPDATE SET
+       next_offset = excluded.next_offset,
+       scan_started_at = excluded.scan_started_at
+     WHERE excluded.scan_started_at > scan_started_at
+        OR (excluded.scan_started_at = scan_started_at
+            AND excluded.next_offset != next_offset)`,
+    [ownerId, ghcrPackage, nextOffset, scanStartedAt],
+  );
+}
+
+export async function shiftGcPackageCursor(
+  db: SqlDatabase,
+  ownerId: string,
+  ghcrPackage: string,
+  deletedCount: number,
+  scanStartedAt: number,
+): Promise<void> {
+  await db.run(
+    `UPDATE gc_package_cursors
+     SET next_offset = MAX(0, next_offset - ?3)
+     WHERE owner_id = ?1
+       AND ghcr_package = ?2
+       AND scan_started_at = ?4
+       AND next_offset > 0`,
+    [ownerId, ghcrPackage, deletedCount, scanStartedAt],
+  );
+}
+
+export async function deleteGcPackageCursor(
+  db: SqlDatabase,
+  ownerId: string,
+  ghcrPackage: string,
+): Promise<void> {
+  await db.run(
+    "DELETE FROM gc_package_cursors WHERE owner_id = ?1 AND ghcr_package = ?2",
+    [ownerId, ghcrPackage],
+  );
+}
 
 export async function listOwnerPackages(
   db: SqlDatabase,
@@ -596,6 +852,14 @@ export async function existingManifestDigests(
   }
 
   return present;
+}
+
+export async function getBlobsEpoch(db: SqlDatabase): Promise<number> {
+  const row = await db.first<{ blobsEpoch: number }>(
+    "SELECT blobs_epoch AS blobsEpoch FROM cache_stats WHERE id = 1",
+  );
+
+  return row?.blobsEpoch ?? 0;
 }
 
 export async function getGcScheduleState(
@@ -842,7 +1106,7 @@ export async function deleteStorePaths(
     storeHash: string | null;
     query: string | null;
   },
-): Promise<number> {
+): Promise<StorePathKey[]> {
   const { where, params } = buildWhere([
     ["blob_id IN (SELECT id FROM blobs WHERE owner_id = ?)", filters.ownerId],
     ["scope = ?", filters.scope],
@@ -850,8 +1114,10 @@ export async function deleteStorePaths(
     ["INSTR(LOWER(store_path), LOWER(?)) > 0", filters.query],
   ]);
 
-  return (await db.run(`DELETE FROM store_paths ${where} RETURNING 1`, params))
-    .changes;
+  return db.all<StorePathKey>(
+    `DELETE FROM store_paths ${where} RETURNING scope, store_hash AS storeHash`,
+    params,
+  );
 }
 
 export async function listPrScopes(

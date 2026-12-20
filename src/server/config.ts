@@ -92,6 +92,8 @@ export interface LoadConfigOptions {
 const OWNER_NAME_RE = /^[\w-]+$/;
 const GHCR_PACKAGE_RE =
   /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/;
+const isPositiveSafeInt = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) > 0;
 
 function parseIntAtLeast(raw: string, min: 0 | 1): number {
   const trimmed = raw.trim();
@@ -157,19 +159,31 @@ function parseRepoPackages(
 
 function parseManualTokens(raw: string | undefined): Map<string, string[]> {
   const result = new Map<string, string[]>();
-  if (!raw?.trim()) {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
     return result;
   }
-  for (const [owner, tokens] of Object.entries(
-    JSON.parse(raw) as Record<string, unknown>,
-  )) {
+  const parsed: unknown = JSON.parse(trimmed);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new TypeError("MANUAL_TOKENS_JSON must be an object");
+  }
+  for (const [owner, tokens] of Object.entries(parsed)) {
     if (!Array.isArray(tokens)) {
       throw new TypeError(`MANUAL_TOKENS_JSON['${owner}'] must be an array`);
     }
-    result.set(
-      owner,
-      tokens.map((item) => String(item).trim()).filter(Boolean),
-    );
+    const normalized: string[] = [];
+    for (const item of tokens) {
+      if (typeof item !== "string") {
+        throw new TypeError(
+          `MANUAL_TOKENS_JSON['${owner}'] entries must be strings`,
+        );
+      }
+      const token = item.trim();
+      if (token) {
+        normalized.push(token);
+      }
+    }
+    result.set(owner, normalized);
   }
 
   return result;
@@ -221,7 +235,9 @@ async function buildConfig(
     );
   }
 
-  const rawOwners = JSON.parse(env.OWNERS_JSON || "[]") as RawOwnerConfig[];
+  const rawOwners = JSON.parse(
+    env.OWNERS_JSON?.trim() || "[]",
+  ) as RawOwnerConfig[];
   if (!Array.isArray(rawOwners) || rawOwners.length === 0) {
     throw new Error("OWNERS_JSON must define at least one owner entry");
   }
@@ -236,6 +252,26 @@ async function buildConfig(
         `invalid owner name '${raw.name}': only ASCII alphanumerics, '-', and '_' are allowed`,
       );
     }
+    const ownerType = raw.owner_type ?? "user";
+    if (ownerType !== "user" && ownerType !== "org") {
+      throw new Error(
+        `invalid owner_type '${String(ownerType)}' for owner '${raw.name}'`,
+      );
+    }
+    if (!isPositiveSafeInt(raw.github_owner_id)) {
+      throw new Error(
+        `invalid github_owner_id '${String(raw.github_owner_id)}' for owner '${raw.name}'`,
+      );
+    }
+    if (
+      raw.github_installation_id !== undefined &&
+      raw.github_installation_id !== null &&
+      !isPositiveSafeInt(raw.github_installation_id)
+    ) {
+      throw new Error(
+        `invalid github_installation_id '${String(raw.github_installation_id)}' for owner '${raw.name}'`,
+      );
+    }
     if (ownersByName.has(raw.name)) {
       throw new Error(`duplicate owner name '${raw.name}'`);
     }
@@ -243,21 +279,38 @@ async function buildConfig(
       throw new Error(`duplicate github_owner_id ${raw.github_owner_id}`);
     }
 
+    const packageTemplate = raw.package_template ?? "{repo}-cache";
+    if (
+      !GHCR_PACKAGE_RE.test(
+        packageTemplate.replaceAll("{repo}", "repo").toLowerCase(),
+      )
+    ) {
+      throw new Error(
+        `invalid package_template '${packageTemplate}' for owner '${raw.name}'`,
+      );
+    }
+    const manualPushPackage = (
+      raw.manual_push_package ?? "manual-cache"
+    ).toLowerCase();
+    if (!GHCR_PACKAGE_RE.test(manualPushPackage)) {
+      throw new Error(
+        `invalid manual_push_package '${manualPushPackage}' for owner '${raw.name}'`,
+      );
+    }
+
     const allowedRepos = new Set(raw.allowed_repos);
     const loaded: LoadedOwner = {
       name: raw.name,
-      ownerType: raw.owner_type ?? "user",
+      ownerType,
       githubOwnerId: raw.github_owner_id,
       githubInstallationId: raw.github_installation_id ?? null,
-      packageTemplate: raw.package_template ?? "{repo}-cache",
+      packageTemplate,
       repoPackages: parseRepoPackages(
         raw.name,
         raw.repo_packages,
         allowedRepos,
       ),
-      manualPushPackage: (
-        raw.manual_push_package ?? "manual-cache"
-      ).toLowerCase(),
+      manualPushPackage,
       mainRefs: raw.main_refs ?? ["refs/heads/main"],
       allowedRepos,
       manualTokens: manualTokensByOwner.get(raw.name) ?? [],
@@ -271,12 +324,15 @@ async function buildConfig(
 
   return {
     publicBaseUrl,
-    registryUrl: stripTrailingSlash(env.GHCR_REGISTRY_URL || "https://ghcr.io"),
+    registryUrl: stripTrailingSlash(
+      env.GHCR_REGISTRY_URL?.trim() || "https://ghcr.io",
+    ),
     githubApiUrl: stripTrailingSlash(
-      env.GITHUB_API_URL || "https://api.github.com",
+      env.GITHUB_API_URL?.trim() || "https://api.github.com",
     ),
     oidcIssuer: stripTrailingSlash(
-      env.GITHUB_OIDC_ISSUER || "https://token.actions.githubusercontent.com",
+      env.GITHUB_OIDC_ISSUER?.trim() ||
+        "https://token.actions.githubusercontent.com",
     ),
     mainKey,
     prKey,
@@ -313,18 +369,38 @@ async function buildConfig(
   };
 }
 
+function cachedConfigMatches(
+  values: readonly (string | number | undefined)[],
+  defaultMax: number,
+  env: ServerRuntimeEnv,
+): boolean {
+  if (values[0] !== defaultMax) {
+    return false;
+  }
+  for (const [i, CONFIG_ENV_KEY] of CONFIG_ENV_KEYS.entries()) {
+    if (values[i + 1] !== env[CONFIG_ENV_KEY]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function loadConfig(
   env: ServerRuntimeEnv,
   options: LoadConfigOptions = {},
 ): Promise<LoadedConfig> {
   const defaultMax = options.defaultMaxGcSubrequests ?? 40;
+  if (
+    cachedConfig &&
+    cachedConfigMatches(cachedConfig.values, defaultMax, env)
+  ) {
+    return cachedConfig.promise;
+  }
   const values: (string | number | undefined)[] = [
     defaultMax,
     ...CONFIG_ENV_KEYS.map((name) => env[name]),
   ];
-  if (cachedConfig?.values.every((value, idx) => value === values[idx])) {
-    return cachedConfig.promise;
-  }
   const promise = buildConfig(env, defaultMax).catch((error: unknown) => {
     if (cachedConfig?.promise === promise) {
       cachedConfig = null;

@@ -33,6 +33,7 @@ export function createWebApp(
   customFetch?: typeof globalThis.fetch,
 ): WebAppHandler {
   let dbInstance: CloseableSqlDatabase | null = null;
+  let generation = 0;
   let initialized: Promise<{
     db: CloseableSqlDatabase;
     config: LoadedConfig;
@@ -40,7 +41,8 @@ export function createWebApp(
 
   function ensureInitialized() {
     if (!initialized) {
-      const pending = (async () => {
+      const initGeneration = generation;
+      initialized = (async () => {
         const libsqlUrl = env.LIBSQL_URL?.trim();
         if (!libsqlUrl) {
           throw new Error(
@@ -48,21 +50,26 @@ export function createWebApp(
           );
         }
         const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
-        dbInstance = openLibsql(
+        const db = openLibsql(
           libsqlUrl,
           env.LIBSQL_AUTH_TOKEN?.trim(),
           customFetch,
         );
+        if (generation !== initGeneration) {
+          db.close();
 
-        return { db: dbInstance, config };
+          throw new Error("web app closed during initialization");
+        }
+        dbInstance = db;
+
+        return { db, config };
       })().catch((error: unknown) => {
-        if (initialized === pending) {
+        if (generation === initGeneration) {
           initialized = null;
         }
 
         throw error;
       });
-      initialized = pending;
     }
 
     return initialized;
@@ -80,6 +87,7 @@ export function createWebApp(
       });
     },
     close(): void {
+      generation += 1;
       dbInstance?.close();
       dbInstance = null;
       initialized = null;

@@ -5,11 +5,14 @@ import type { AppBindings } from "../app.ts";
 import { deletePrScope } from "../db.ts";
 import { verifyWebhookSignature } from "../github.ts";
 import { log } from "../log.ts";
+import { invalidateNarInfoCache } from "./cache.ts";
+
+const decoder = new TextDecoder();
 
 interface PullRequestWebhook {
-  action: string;
-  repository: { name: string; owner: { id: number } };
-  pull_request: { number: number };
+  action?: unknown;
+  repository?: { name?: unknown; owner?: { id?: unknown } };
+  pull_request?: { number?: unknown };
 }
 
 export async function handleWebhook(
@@ -36,29 +39,47 @@ export async function handleWebhook(
     return c.body(null, 204);
   }
 
-  let payload: PullRequestWebhook;
+  let parsed: unknown;
   try {
-    payload = JSON.parse(
-      new TextDecoder().decode(rawBody),
-    ) as PullRequestWebhook;
+    parsed = JSON.parse(decoder.decode(rawBody));
   } catch (error) {
     return c.text(`invalid webhook JSON: ${errorMessage(error)}`, 400);
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return c.text("invalid webhook payload", 400);
+  }
 
+  const payload = parsed as PullRequestWebhook;
   if (payload.action === "closed") {
-    const owner = config.ownersByGithubId.get(payload.repository.owner.id);
+    const repoName = payload.repository?.name;
+    const ownerId = payload.repository?.owner?.id;
+    const prNumber = payload.pull_request?.number;
+    if (
+      typeof repoName !== "string" ||
+      !repoName ||
+      typeof ownerId !== "number" ||
+      !Number.isSafeInteger(ownerId) ||
+      typeof prNumber !== "number" ||
+      !Number.isSafeInteger(prNumber) ||
+      prNumber <= 0
+    ) {
+      return c.text("invalid pull_request closed payload", 400);
+    }
+
+    const owner = config.ownersByGithubId.get(ownerId);
     if (owner) {
       const removed = await deletePrScope(
         c.get("db"),
         owner.name,
-        payload.repository.name,
-        payload.pull_request.number,
+        repoName,
+        prNumber,
       );
+      invalidateNarInfoCache(c, removed);
       log.info("cleaned PR overlay on pull_request closed webhook", {
         owner: owner.name,
-        repo: payload.repository.name,
-        pr: payload.pull_request.number,
-        removed,
+        repo: repoName,
+        pr: prNumber,
+        removed: removed.length,
       });
     }
   }

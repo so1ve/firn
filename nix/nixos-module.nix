@@ -7,7 +7,7 @@
 let
   cfg = config.services.firn;
 
-  credentials = lib.filter (x: x != null) [
+  credentials = builtins.filter (s: s != "") [
     (lib.optionalString (cfg.mainSigningKeyFile != null) "main-signing-key:${cfg.mainSigningKeyFile}")
     (lib.optionalString (cfg.prSigningKeyFile != null) "pr-signing-key:${cfg.prSigningKeyFile}")
     (lib.optionalString (
@@ -67,7 +67,7 @@ in
     };
 
     githubAppId = lib.mkOption {
-      type = lib.types.nullOr lib.types.int;
+      type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       description = "Optional numeric GitHub App ID for GHCR GC deletion and manual pushes.";
     };
@@ -159,6 +159,21 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.owners != [ ];
+        message = "services.firn.owners must contain at least one owner entry.";
+      }
+      {
+        assertion = (cfg.githubAppId == null) == (cfg.githubAppPrivateKeyFile == null);
+        message = "services.firn.githubAppId and services.firn.githubAppPrivateKeyFile must be set together.";
+      }
+      {
+        assertion = cfg.libsqlAuthTokenFile == null || cfg.libsqlUrl != null;
+        message = "services.firn.libsqlAuthTokenFile requires services.firn.libsqlUrl.";
+      }
+    ];
+
     systemd.services.firn = {
       description = "Firn Nix binary cache index";
       after = [ "network-online.target" ];
@@ -173,9 +188,11 @@ in
         GC_PR_TTL_DAYS = toString cfg.gc.prTtlDays;
         GC_MAIN_LRU_DAYS = toString cfg.gc.mainLruDays;
         GC_INTERVAL_MINUTES = toString cfg.gc.intervalMinutes;
-        FIRN_DB_PATH = "/var/lib/firn/firn.db";
         MAIN_SIGNING_KEY_FILE = "/run/credentials/firn.service/main-signing-key";
         PR_SIGNING_KEY_FILE = "/run/credentials/firn.service/pr-signing-key";
+      }
+      // lib.optionalAttrs (cfg.libsqlUrl == null) {
+        FIRN_DB_PATH = "/var/lib/firn/firn.db";
       }
       // lib.optionalAttrs (cfg.githubAppId != null) {
         GITHUB_APP_ID = toString cfg.githubAppId;
@@ -208,8 +225,7 @@ in
       serviceConfig = {
         Type = "simple";
         DynamicUser = true;
-        StateDirectory = "firn";
-        LoadCredential = builtins.filter (s: s != "") credentials;
+        LoadCredential = credentials;
         ExecStart = "${lib.getExe cfg.package} serve";
         Restart = "on-failure";
         RestartSec = "5s";
@@ -217,6 +233,11 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
+        UMask = "0077";
+      }
+      // lib.optionalAttrs (cfg.libsqlUrl == null) {
+        StateDirectory = "firn";
+        StateDirectoryMode = "0700";
       }
       // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;

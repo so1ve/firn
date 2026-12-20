@@ -99,23 +99,43 @@ export async function runDatabaseMigrations(
   }
 }
 
+function parseEnvInt(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max?: number,
+): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return fallback;
+  }
+  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    (max !== undefined && value > max)
+  ) {
+    throw new Error(
+      `invalid ${name}: expected integer${max === undefined ? ` >= ${min}` : ` in ${min}..${max}`}, got '${raw}'`,
+    );
+  }
+
+  return value;
+}
+
 export async function startNodeServer(
   options: NodeServerOptions = {},
 ): Promise<RunningNodeServer> {
   const env = resolveEnvWithFiles(options.env ?? process.env);
-  const host = options.host ?? env.HOST?.trim() ?? "127.0.0.1";
-  const port = options.port ?? Number.parseInt(env.PORT ?? "8787", 10);
+  const host = options.host ?? (env.HOST?.trim() || "127.0.0.1");
+  const port = options.port ?? parseEnvInt("PORT", env.PORT, 8787, 0, 65_535);
   const gcIntervalMinutes =
     options.gcIntervalMinutes ??
-    Number.parseInt(env.GC_INTERVAL_MINUTES ?? "30", 10);
+    parseEnvInt("GC_INTERVAL_MINUTES", env.GC_INTERVAL_MINUTES, 30, 0);
 
-  const config = await loadConfig(env, { defaultMaxGcSubrequests: 10_000 });
+  const config = await loadConfig(env, { defaultMaxGcSubrequests: 200 });
   const { db, storage } = openDatabaseFromResolvedEnv(options, env);
-
-  const applied = await applyMigrations(db);
-  if (applied.length > 0) {
-    log.info("applied database migrations", { applied });
-  }
 
   const app = new Hono();
   const staticHandler = serveStatic({ root: DEFAULT_PUBLIC_DIR });
@@ -127,15 +147,33 @@ export async function startNodeServer(
     createApp(() => ({ db, config })),
   );
 
+  let server: ReturnType<typeof serve>;
+  try {
+    const applied = await applyMigrations(db);
+    if (applied.length > 0) {
+      log.info("applied database migrations", { applied });
+    }
+
+    server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {
+      const instance = serve({ fetch: app.fetch, hostname: host, port }, () =>
+        resolve(instance),
+      );
+      instance.once("error", reject);
+    });
+  } catch (error) {
+    db.close();
+
+    throw error;
+  }
+
   let gcTimer: ReturnType<typeof setInterval> | undefined;
-  let gcInFlight = false;
+  let activeGc: Promise<unknown> | null = null;
   if (gcIntervalMinutes > 0) {
     gcTimer = setInterval(() => {
-      if (gcInFlight) {
+      if (activeGc) {
         return;
       }
-      gcInFlight = true;
-      void runGc(db, config, false, {
+      activeGc = runGc(db, config, false, {
         maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
       })
         .catch((error: unknown) => {
@@ -144,20 +182,11 @@ export async function startNodeServer(
           });
         })
         .finally(() => {
-          gcInFlight = false;
+          activeGc = null;
         });
     }, gcIntervalMinutes * 60_000);
     gcTimer.unref();
   }
-
-  const server = await new Promise<ReturnType<typeof serve>>(
-    (resolve, reject) => {
-      const instance = serve({ fetch: app.fetch, hostname: host, port }, () =>
-        resolve(instance),
-      );
-      instance.once("error", reject);
-    },
-  );
 
   const address = server.address();
   const actualPort =
@@ -179,12 +208,14 @@ export async function startNodeServer(
 
       return new Promise((resolve, reject) => {
         server.close((error) => {
-          db.close();
-          if (error) {
-            reject(error);
-          } else {
-            resolve();
-          }
+          void (activeGc ?? Promise.resolve()).then(() => {
+            db.close();
+            if (error) {
+              reject(error);
+            } else {
+              resolve();
+            }
+          });
         });
         if ("closeAllConnections" in server) {
           server.closeAllConnections();

@@ -10,12 +10,10 @@ import {
   validateSha256Hex,
   validateSha256NixBase32,
 } from "../../shared/nix-format.ts";
-import { OciClient } from "../../shared/oci.ts";
+import { OciClient, OciHttpError } from "../../shared/oci.ts";
 import type {
   CommitEntry,
-  CommitRequest,
   CommitResponse,
-  PlanRequest,
   PlanResponse,
 } from "../../shared/protocol.ts";
 import type { AppBindings, HttpErrorStatus } from "../app.ts";
@@ -37,6 +35,7 @@ import {
   verifyOidcToken,
 } from "../github.ts";
 import { log } from "../log.ts";
+import { invalidateNarInfoCache } from "./cache.ts";
 
 interface AuthenticatedUpload {
   owner: LoadedOwner;
@@ -83,16 +82,125 @@ async function matchManualOwner(
   return matched;
 }
 
-async function authenticate(
-  config: LoadedConfig,
-  request: Request,
-  requestedOwner: string | undefined,
-): Promise<AuthenticatedUpload> {
-  const token = extractBearerToken(request.headers.get("authorization"));
-  if (!token) {
-    throw new HttpError(401, "missing or invalid Bearer Authorization header");
+async function parseJsonObject(
+  c: Context<AppBindings>,
+): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch (error) {
+    throw new HttpError(400, `invalid JSON body: ${errorMessage(error)}`);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "request body must be a JSON object");
   }
 
+  return body as Record<string, unknown>;
+}
+
+function parseOptionalOwner(body: Record<string, unknown>): string | undefined {
+  if (body.owner === undefined) {
+    return undefined;
+  }
+  if (typeof body.owner !== "string") {
+    throw new HttpError(400, "owner must be a string");
+  }
+
+  return body.owner;
+}
+
+function normalizeDeriver(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === "") {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new TypeError("deriver must be a string");
+  }
+  if (raw === "unknown-deriver") {
+    return raw;
+  }
+
+  return storePathBasename(
+    raw.startsWith("/nix/store/") ? raw : `/nix/store/${raw}`,
+  );
+}
+
+function requireString(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${field} must be a string`);
+  }
+
+  return value;
+}
+
+function requireNonNegativeSafeInt(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${field} must be a non-negative integer`);
+  }
+
+  return value;
+}
+
+interface ParsedCommitEntry {
+  storeHash: string;
+  storePath: string;
+  narHash: string;
+  narSize: number;
+  fileHash: string;
+  fileSize: number;
+  manifestDigest: string;
+  blobDigest: string;
+  deriver: string | null;
+  references: string[];
+}
+
+function parseCommitEntry(raw: unknown): ParsedCommitEntry {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("entry must be an object");
+  }
+  const entry = raw as Partial<CommitEntry>;
+  const manifestRaw = requireString(entry.manifest_digest, "manifest_digest");
+  if (!manifestRaw.startsWith("sha256:")) {
+    throw new Error("manifest_digest must start with 'sha256:'");
+  }
+  const blobDigestRaw = requireString(entry.blob_digest, "blob_digest");
+  const narHash = requireString(entry.nar_hash, "nar_hash");
+  const fileHash = requireString(entry.file_hash, "file_hash");
+  const storePath = requireString(entry.store_path, "store_path");
+  if (entry.references !== undefined && !Array.isArray(entry.references)) {
+    throw new Error("references must be an array");
+  }
+
+  const manifestHex = manifestRaw.slice(7);
+  validateSha256Hex(blobDigestRaw);
+  validateSha256Hex(manifestHex);
+  validateSha256NixBase32(narHash);
+  validateSha256NixBase32(fileHash);
+
+  const refs = entry.references ?? [];
+  for (const ref of refs) {
+    requireString(ref, "references entries");
+  }
+
+  return {
+    storeHash: storeHashFromPath(storePath),
+    storePath,
+    narHash,
+    narSize: requireNonNegativeSafeInt(entry.nar_size, "nar_size"),
+    fileHash,
+    fileSize: requireNonNegativeSafeInt(entry.file_size, "file_size"),
+    blobDigest: blobDigestRaw.toLowerCase(),
+    manifestDigest: `sha256:${manifestHex.toLowerCase()}`,
+    deriver: normalizeDeriver(entry.deriver),
+    references: normalizeReferences(refs),
+  };
+}
+
+async function authenticate(
+  config: LoadedConfig,
+  token: string,
+  requestedOwner: string | undefined,
+): Promise<AuthenticatedUpload> {
   const manualOwner = await matchManualOwner(config, requestedOwner, token);
   if (manualOwner) {
     return {
@@ -163,57 +271,69 @@ async function authenticate(
   };
 }
 
-async function validateAndSign(
+async function verifyAndSign(
   oci: OciClient,
   repository: string,
   pullToken: string,
   config: LoadedConfig,
   auth: AuthenticatedUpload,
-  entry: CommitEntry,
+  entry: ParsedCommitEntry,
   now: number,
+  manifestChecks: Map<string, Promise<void>>,
 ): Promise<CommitRecord> {
-  const { storeHash, blobDigest, manifestDigest, references, deriver } =
-    tryHttp(400, () => {
-      if (!entry.manifest_digest.startsWith("sha256:")) {
-        throw new Error("manifest_digest must start with 'sha256:'");
-      }
-      const manifestHex = entry.manifest_digest.slice(7);
-      validateSha256Hex(entry.blob_digest);
-      validateSha256Hex(manifestHex);
-      validateSha256NixBase32(entry.nar_hash);
-      validateSha256NixBase32(entry.file_hash);
+  const verifyKey = `${entry.manifestDigest}\0${entry.blobDigest}\0${entry.fileSize}`;
+  let pendingVerify = manifestChecks.get(verifyKey);
+  if (!pendingVerify) {
+    pendingVerify = oci
+      .verifyManifestAndBlob(
+        repository,
+        entry.manifestDigest,
+        entry.blobDigest,
+        entry.fileSize,
+        pullToken,
+      )
+      .catch(async (error: unknown) => {
+        if (
+          error instanceof OciHttpError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          const freshToken = await acquirePullToken(
+            config,
+            auth.owner,
+            oci,
+            repository,
+            { forceRefresh: true },
+          );
 
-      return {
-        storeHash: storeHashFromPath(entry.store_path),
-        blobDigest: entry.blob_digest.toLowerCase(),
-        manifestDigest: `sha256:${manifestHex.toLowerCase()}`,
-        references: normalizeReferences(entry.references ?? []),
-        deriver: entry.deriver
-          ? entry.deriver.startsWith("/nix/store/")
-            ? storePathBasename(entry.deriver)
-            : entry.deriver
-          : null,
-      };
-    });
+          return oci.verifyManifestAndBlob(
+            repository,
+            entry.manifestDigest,
+            entry.blobDigest,
+            entry.fileSize,
+            freshToken,
+          );
+        }
 
-  await oci
-    .verifyManifestAndBlob(
-      repository,
-      manifestDigest,
-      blobDigest,
-      entry.file_size,
-      pullToken,
-    )
-    .catch((error: unknown) => {
-      throw new HttpError(
-        400,
-        `GHCR verification failed: ${errorMessage(error)}`,
-      );
-    });
+        throw error;
+      })
+      .catch((error: unknown) => {
+        throw new HttpError(
+          400,
+          `GHCR verification failed: ${errorMessage(error)}`,
+        );
+      });
+    manifestChecks.set(verifyKey, pendingVerify);
+  }
+  await pendingVerify;
 
   const signingKey = auth.prInfo ? config.prKey : config.mainKey;
   const signature = await signingKey.signFingerprint(
-    fingerprint(entry.store_path, entry.nar_hash, entry.nar_size, references),
+    fingerprint(
+      entry.storePath,
+      entry.narHash,
+      entry.narSize,
+      entry.references,
+    ),
   );
 
   return {
@@ -221,30 +341,49 @@ async function validateAndSign(
     scope: auth.scope,
     prInfo: auth.prInfo,
     ghcrPackage: auth.ghcrPackage,
-    manifestDigest,
-    blobDigest,
-    fileSize: entry.file_size,
-    storeHash,
-    storePath: entry.store_path,
-    narHash: entry.nar_hash,
-    narSize: entry.nar_size,
-    fileHash: entry.file_hash,
-    deriver,
-    references,
+    manifestDigest: entry.manifestDigest,
+    blobDigest: entry.blobDigest,
+    fileSize: entry.fileSize,
+    storeHash: entry.storeHash,
+    storePath: entry.storePath,
+    narHash: entry.narHash,
+    narSize: entry.narSize,
+    fileHash: entry.fileHash,
+    deriver: entry.deriver,
+    references: entry.references,
     signature,
     now,
   };
 }
 
+function requireBearerToken(request: Request): string {
+  const token = extractBearerToken(request.headers.get("authorization"));
+  if (!token) {
+    throw new HttpError(401, "missing or invalid Bearer Authorization header");
+  }
+
+  return token;
+}
+
 export async function handleUploadPlan(
   c: Context<AppBindings>,
 ): Promise<Response> {
+  const token = requireBearerToken(c.req.raw);
   const config = c.get("config");
-  const body = await c.req.json<PlanRequest>();
-  const auth = await authenticate(config, c.req.raw, body.owner);
-  const hashes = tryHttp(400, () =>
-    (body.store_paths ?? []).map((p) => storeHashFromPath(p)),
-  );
+  const body = await parseJsonObject(c);
+  const auth = await authenticate(config, token, parseOptionalOwner(body));
+  const rawPaths = body.store_paths ?? [];
+  if (!Array.isArray(rawPaths)) {
+    throw new HttpError(400, "store_paths must be an array");
+  }
+  const hashes = tryHttp(400, () => {
+    const seen = new Set<string>();
+    for (const p of rawPaths) {
+      seen.add(storeHashFromPath(requireString(p, "store_paths entries")));
+    }
+
+    return [...seen];
+  });
 
   const existing = await existingStoreHashes(c.get("db"), auth.scope, hashes);
   const missing = hashes.filter((hash) => !existing.has(hash));
@@ -283,28 +422,46 @@ export async function handleUploadPlan(
 export async function handleUploadCommit(
   c: Context<AppBindings>,
 ): Promise<Response> {
+  const token = requireBearerToken(c.req.raw);
   const config = c.get("config");
-  const body = await c.req.json<CommitRequest>();
-  const auth = await authenticate(config, c.req.raw, body.owner);
+  const body = await parseJsonObject(c);
+  const auth = await authenticate(config, token, parseOptionalOwner(body));
+  const rawEntries = body.entries ?? [];
+  if (!Array.isArray(rawEntries)) {
+    throw new HttpError(400, "entries must be an array");
+  }
+  const entries = tryHttp(400, () =>
+    rawEntries.map((entry) => parseCommitEntry(entry)),
+  );
   const repo = ghcrRepository(auth.owner.name, auth.ghcrPackage);
   const oci = new OciClient(config.registryUrl);
   const now = unixNow();
-  const entries = body.entries ?? [];
   const pullToken =
     entries.length > 0
       ? await acquirePullToken(config, auth.owner, oci, repo)
       : "";
+  const manifestChecks = new Map<string, Promise<void>>();
 
   const records = await Promise.all(
     entries.map((entry) =>
-      validateAndSign(oci, repo, pullToken, config, auth, entry, now),
+      verifyAndSign(
+        oci,
+        repo,
+        pullToken,
+        config,
+        auth,
+        entry,
+        now,
+        manifestChecks,
+      ),
     ),
   );
-  const committed = await commitEntries(
+  const { committed, overwritten } = await commitEntries(
     c.get("db"),
     records,
     config.cache.touchThrottleSeconds,
   );
+  invalidateNarInfoCache(c, overwritten);
 
   log.info("committed cache entries", {
     owner: auth.owner.name,

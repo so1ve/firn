@@ -1,6 +1,11 @@
 import type { Context } from "hono";
 
-import { MAIN_SCOPE, errorMessage, prScope } from "../../shared/format.ts";
+import {
+  MAIN_SCOPE,
+  errorMessage,
+  parsePrScope,
+  prScope,
+} from "../../shared/format.ts";
 import {
   CACHE_PRIORITY,
   renderNarInfo,
@@ -9,9 +14,9 @@ import {
   validateSha256Hex,
   validateStoreHash,
 } from "../../shared/nix-format.ts";
-import { OciClient } from "../../shared/oci.ts";
+import { OciClient, OciHttpError } from "../../shared/oci.ts";
 import type { PublicKeysResponse } from "../../shared/protocol.ts";
-import type { AppBindings } from "../app.ts";
+import type { AppBindings, EdgeCache } from "../app.ts";
 import { isDatabaseOverloadedError, parsePrParams } from "../app.ts";
 import { ghcrRepository } from "../config.ts";
 import {
@@ -24,6 +29,19 @@ import { log } from "../log.ts";
 
 const CACHE_INFO_MAX_AGE = 3600;
 const PR_NARINFO_MAX_AGE = 300;
+const accessMetaHeader = "x-firn-access";
+
+const ociClientsByRegistry = new Map<string, OciClient>();
+
+function getOciClient(registryUrl: string): OciClient {
+  let client = ociClientsByRegistry.get(registryUrl);
+  if (!client) {
+    client = new OciClient(registryUrl);
+    ociClientsByRegistry.set(registryUrl, client);
+  }
+
+  return client;
+}
 
 const textResponse = (body: string, contentType: string, maxAge: number) =>
   new Response(body, {
@@ -34,11 +52,158 @@ const textResponse = (body: string, contentType: string, maxAge: number) =>
     },
   });
 
-function narInfoCacheKeyForUrl(rawUrl: string): Request {
-  const url = new URL(rawUrl);
+export function narInfoCacheKey(
+  baseUrl: string,
+  scope: string,
+  storeHash: string,
+): Request {
+  const origin = new URL(baseUrl).origin;
+  const pr = scope === MAIN_SCOPE ? null : parsePrScope(scope);
+  const pathname = pr
+    ? `/pr/${pr.owner}/${pr.repo}/${pr.number}/${storeHash}.narinfo`
+    : `/${storeHash}.narinfo`;
 
-  return new Request(`${url.origin}${url.pathname}`, { method: "GET" });
+  return new Request(`${origin}${pathname}`, { method: "GET" });
 }
+
+export function invalidateNarInfoKeys(
+  edgeCache: EdgeCache | undefined,
+  baseUrl: string,
+  entries: readonly { scope: string; storeHash: string }[],
+): Promise<void> | null {
+  if (!edgeCache?.delete || entries.length === 0) {
+    return null;
+  }
+  const deleteEntry = edgeCache.delete.bind(edgeCache);
+  const origin = new URL(baseUrl).origin;
+  const seen = new Set<string>();
+  const tasks: Promise<void>[] = [];
+  for (const { scope, storeHash } of entries) {
+    if (scope !== MAIN_SCOPE && parsePrScope(scope) === null) {
+      continue;
+    }
+    const dedupeKey = `${scope}\0${storeHash}`;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+    tasks.push(
+      deleteEntry(narInfoCacheKey(origin, scope, storeHash)).then(
+        () => {},
+        (error: unknown) => {
+          log.warn("failed to invalidate narinfo edge cache", {
+            hash: storeHash,
+            scope,
+            error: errorMessage(error),
+          });
+        },
+      ),
+    );
+  }
+
+  return tasks.length > 0 ? Promise.all(tasks).then(() => {}) : null;
+}
+
+export function invalidateNarInfoCache(
+  c: Context<AppBindings>,
+  entries: readonly { scope: string; storeHash: string }[],
+): void {
+  const pending = invalidateNarInfoKeys(
+    c.get("edgeCache"),
+    c.get("config").publicBaseUrl,
+    entries,
+  );
+  if (pending) {
+    c.get("waitUntil")(pending);
+  }
+}
+
+function parseAccessMeta(
+  header: string,
+): { storePathId: number; lastAccessedAt: number; expiresAt: number } | null {
+  const match = /^(\d+):(\d+):(\d+)$/.exec(header);
+  if (!match) {
+    return null;
+  }
+  const storePathId = Number(match[1]);
+  const lastAccessedAt = Number(match[2]);
+  const expiresAt = Number(match[3]);
+  if (
+    !Number.isSafeInteger(storePathId) ||
+    !Number.isSafeInteger(lastAccessedAt) ||
+    !Number.isSafeInteger(expiresAt)
+  ) {
+    return null;
+  }
+
+  return { storePathId, lastAccessedAt, expiresAt };
+}
+
+function withAccessMeta(
+  response: Response,
+  storePathId: number,
+  lastAccessedAt: number,
+  expiresAt: number,
+  maxAge?: number,
+): Response {
+  const headers = new Headers(response.headers);
+  headers.set(
+    accessMetaHeader,
+    `${storePathId}:${lastAccessedAt}:${expiresAt}`,
+  );
+  if (maxAge !== undefined) {
+    headers.set("Cache-Control", `public, max-age=${maxAge}`);
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function stripInternalCacheHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.delete(accessMetaHeader);
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+const shouldTouchAccess = (
+  now: number,
+  lastAccessedAt: number,
+  touchThrottleSeconds: number,
+): boolean =>
+  now > lastAccessedAt && now - lastAccessedAt > touchThrottleSeconds;
+
+const touchAccess = (
+  c: Context<AppBindings>,
+  storePathId: number,
+  now: number,
+  touchThrottleSeconds: number,
+): Promise<boolean> =>
+  touchAccessedThrottled(
+    c.get("db"),
+    storePathId,
+    now,
+    touchThrottleSeconds,
+  ).then(
+    () => true,
+    (error: unknown) => {
+      if (!isDatabaseOverloadedError(error)) {
+        log.warn("failed to update last_accessed_at", {
+          id: storePathId,
+          error: errorMessage(error),
+        });
+      }
+
+      return false;
+    },
+  );
 
 function scheduleAccessTouch(
   c: Context<AppBindings>,
@@ -47,24 +212,10 @@ function scheduleAccessTouch(
 ): void {
   const now = unixNow();
   const { touchThrottleSeconds } = c.get("config").cache;
-  if (now <= lastAccessedAt || now - lastAccessedAt < touchThrottleSeconds) {
+  if (!shouldTouchAccess(now, lastAccessedAt, touchThrottleSeconds)) {
     return;
   }
-  c.get("waitUntil")(
-    touchAccessedThrottled(
-      c.get("db"),
-      storePathId,
-      now,
-      touchThrottleSeconds,
-    ).catch((error: unknown) => {
-      if (!isDatabaseOverloadedError(error)) {
-        log.warn("failed to update last_accessed_at", {
-          id: storePathId,
-          error: errorMessage(error),
-        });
-      }
-    }),
-  );
+  c.get("waitUntil")(touchAccess(c, storePathId, now, touchThrottleSeconds));
 }
 
 function prScopeFromParams(c: Context<AppBindings>): string {
@@ -88,12 +239,58 @@ async function serveNarInfo(
     return c.text("invalid store hash", 404);
   }
 
-  const edgeCache = c.get("edgeCache");
-  const cacheKey = edgeCache ? narInfoCacheKeyForUrl(c.req.url) : null;
+  const config = c.get("config");
+  const { touchThrottleSeconds } = config.cache;
+  const maxAge =
+    scope === MAIN_SCOPE ? config.cache.mainNarinfoMaxAge : PR_NARINFO_MAX_AGE;
+  const edgeCache = maxAge > 0 ? c.get("edgeCache") : undefined;
+  const cacheKey = edgeCache
+    ? narInfoCacheKey(config.publicBaseUrl, scope, storeHash)
+    : null;
   if (edgeCache && cacheKey) {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
-      return cached;
+      const accessHeader = cached.headers.get(accessMetaHeader);
+      if (!accessHeader) {
+        return cached;
+      }
+      const meta = parseAccessMeta(accessHeader);
+      if (meta) {
+        const now = unixNow();
+        if (shouldTouchAccess(now, meta.lastAccessedAt, touchThrottleSeconds)) {
+          const remainingMaxAge = meta.expiresAt - now;
+          const refreshed = remainingMaxAge > 0 ? cached.clone() : null;
+          c.get("waitUntil")(
+            touchAccess(c, meta.storePathId, now, touchThrottleSeconds).then(
+              (touched) => {
+                if (!touched || !refreshed) {
+                  return;
+                }
+
+                return edgeCache
+                  .put(
+                    cacheKey,
+                    withAccessMeta(
+                      refreshed,
+                      meta.storePathId,
+                      now,
+                      meta.expiresAt,
+                      remainingMaxAge,
+                    ),
+                  )
+                  .catch((error: unknown) => {
+                    log.warn("failed to refresh edge cache access metadata", {
+                      path: c.req.path,
+                      error: errorMessage(error),
+                    });
+                  });
+              },
+            ),
+          );
+        }
+      }
+
+      return stripInternalCacheHeaders(cached);
     }
   }
 
@@ -102,12 +299,12 @@ async function serveNarInfo(
     return c.text("narinfo not found", 404, { "Cache-Control": "no-store" });
   }
 
-  scheduleAccessTouch(c, stored.id, stored.lastAccessedAt);
-
-  const maxAge =
-    scope === MAIN_SCOPE
-      ? c.get("config").cache.mainNarinfoMaxAge
-      : PR_NARINFO_MAX_AGE;
+  const now = unixNow();
+  const needsTouch = shouldTouchAccess(
+    now,
+    stored.lastAccessedAt,
+    touchThrottleSeconds,
+  );
   const response = textResponse(
     renderNarInfo({
       ...stored,
@@ -117,15 +314,35 @@ async function serveNarInfo(
     "text/x-nix-narinfo",
     maxAge,
   );
-  if (edgeCache && cacheKey && maxAge > 0) {
-    c.get("waitUntil")(
-      edgeCache.put(cacheKey, response.clone()).catch((error: unknown) => {
-        log.warn("failed to populate edge cache", {
-          path: c.req.path,
-          error: errorMessage(error),
+  if (edgeCache && cacheKey) {
+    const expiresAt = now + maxAge;
+    const cachedResponse = response.clone();
+    const putCache = (recordedAccessedAt: number) =>
+      edgeCache
+        .put(
+          cacheKey,
+          withAccessMeta(
+            cachedResponse,
+            stored.id,
+            recordedAccessedAt,
+            expiresAt,
+          ),
+        )
+        .catch((error: unknown) => {
+          log.warn("failed to populate edge cache", {
+            path: c.req.path,
+            error: errorMessage(error),
+          });
         });
-      }),
+    c.get("waitUntil")(
+      needsTouch
+        ? touchAccess(c, stored.id, now, touchThrottleSeconds).then((touched) =>
+            putCache(touched ? now : stored.lastAccessedAt),
+          )
+        : putCache(stored.lastAccessedAt),
     );
+  } else if (needsTouch) {
+    c.get("waitUntil")(touchAccess(c, stored.id, now, touchThrottleSeconds));
   }
 
   return response;
@@ -139,7 +356,7 @@ async function serveNar(
   if (!fileName.endsWith(".nar.zst")) {
     return c.text("invalid nar filename", 404);
   }
-  const digestHex = fileName.slice(0, -".nar.zst".length);
+  const digestHex = fileName.slice(0, -".nar.zst".length).toLowerCase();
   try {
     validateSha256Hex(digestHex);
   } catch {
@@ -148,24 +365,41 @@ async function serveNar(
 
   const blob = await getBlobForDownload(c.get("readDb"), scope, digestHex);
   if (!blob) {
-    return c.text("nar blob not found", 404);
+    return c.text("nar blob not found", 404, { "Cache-Control": "no-store" });
   }
-  scheduleAccessTouch(c, blob.storePathId, blob.lastAccessedAt);
 
   const config = c.get("config");
-  const oci = new OciClient(config.registryUrl);
+  const oci = getOciClient(config.registryUrl);
   const repo = ghcrRepository(blob.ownerId, blob.ghcrPackage);
-  const pullToken = await acquirePullToken(
-    config,
-    config.ownersByName.get(blob.ownerId),
-    oci,
-    repo,
-  );
+  const owner = config.ownersByName.get(blob.ownerId);
+  let pullToken = await acquirePullToken(config, owner, oci, repo);
+  let redirectUrl: string;
+  try {
+    redirectUrl = await oci.resolveBlobRedirect(
+      repo,
+      blob.blobDigest,
+      pullToken,
+    );
+  } catch (error) {
+    if (
+      !(error instanceof OciHttpError) ||
+      (error.status !== 401 && error.status !== 403)
+    ) {
+      throw error;
+    }
+    pullToken = await acquirePullToken(config, owner, oci, repo, {
+      forceRefresh: true,
+    });
+    redirectUrl = await oci.resolveBlobRedirect(
+      repo,
+      blob.blobDigest,
+      pullToken,
+    );
+  }
+  scheduleAccessTouch(c, blob.storePathId, blob.lastAccessedAt);
+  c.header("Cache-Control", "no-store");
 
-  return c.redirect(
-    await oci.resolveBlobRedirect(repo, blob.blobDigest, pullToken),
-    302,
-  );
+  return c.redirect(redirectUrl, 302);
 }
 
 export function handlePublicKeys(c: Context<AppBindings>): Response {

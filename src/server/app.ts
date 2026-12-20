@@ -24,7 +24,11 @@ import {
   handlePrNarInfo,
   handlePublicKeys,
 } from "./routes/cache.ts";
-import { handleDashboard, handlePublicPaths } from "./routes/ui.ts";
+import {
+  handleDashboard,
+  handlePublicOverview,
+  handlePublicPaths,
+} from "./routes/ui.ts";
 import { handleUploadCommit, handleUploadPlan } from "./routes/upload.ts";
 import { handleWebhook } from "./routes/webhook.ts";
 
@@ -44,17 +48,19 @@ export class HttpError extends Error {
 export interface EdgeCache {
   match: (request: Request) => Promise<Response | undefined>;
   put: (request: Request, response: Response) => Promise<void>;
+  delete?: (request: Request) => Promise<boolean>;
 }
 
 const DB_OVERLOADED_RE =
   /D1 DB is overloaded|DB overloaded|Too many resources consumed|database is overloaded|SQLITE_BUSY|database is locked/i;
+const REPO_NAME_RE = /^[\w.-]+$/;
 
 const matchesOverloadedError = (error: unknown): boolean =>
   (error instanceof HttpServerError &&
     (error.status === 429 || error.status === 503)) ||
   (error instanceof ResponseError &&
     typeof error.code === "string" &&
-    /^SQLITE_BUSY(?:$|_)/i.test(error.code)) ||
+    /^SQLITE_(?:BUSY|LOCKED)(?:$|_)/i.test(error.code)) ||
   DB_OVERLOADED_RE.test(errorMessage(error));
 
 export const isDatabaseOverloadedError = (error: unknown): boolean =>
@@ -103,15 +109,19 @@ export function parsePrParams(
   if (!c.get("config").ownersByName.has(owner)) {
     throw new HttpError(404, `unknown owner '${owner}'`);
   }
+  const repo = c.req.param("repo") ?? "";
+  if (!REPO_NAME_RE.test(repo) || repo === "." || repo === "..") {
+    throw new HttpError(invalidNumberStatus, "invalid repository name");
+  }
   const rawNumber = c.req.param("number") ?? "";
-  const prNumber = /^\d+$/.test(rawNumber)
-    ? Number.parseInt(rawNumber, 10)
+  const prNumber = /^[1-9]\d*$/.test(rawNumber)
+    ? Number(rawNumber)
     : Number.NaN;
-  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+  if (!Number.isSafeInteger(prNumber)) {
     throw new HttpError(invalidNumberStatus, "invalid pull request number");
   }
 
-  return { owner, repo: c.req.param("repo") ?? "", prNumber };
+  return { owner, repo, prNumber };
 }
 
 function defaultWaitUntil(promise: Promise<unknown>): void {
@@ -142,6 +152,7 @@ export function createApp<E extends object = object>(
 
   app.get("/", handleDashboard);
   app.get("/api/v1/public-keys", handlePublicKeys);
+  app.get("/api/v1/public/overview", handlePublicOverview);
   app.get("/api/v1/public/paths", handlePublicPaths);
   app.post("/api/v1/uploads/plan", handleUploadPlan);
   app.post("/api/v1/uploads/commit", handleUploadCommit);

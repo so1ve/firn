@@ -117,6 +117,12 @@ export function storePathBasename(storePath: string): string {
     throw new Error(`invalid Nix store path '${storePath}'`);
   }
   validateStoreHash(rest.slice(0, 32));
+  for (let i = 33; i < rest.length; i += 1) {
+    const code = rest.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) {
+      throw new Error(`invalid Nix store path '${storePath}'`);
+    }
+  }
 
   return rest;
 }
@@ -131,7 +137,7 @@ export function normalizeReferences(references: readonly string[]): string[] {
     ),
   );
 
-  return [...new Set(normalized.sort())];
+  return [...new Set(normalized)].sort();
 }
 
 export function fingerprint(
@@ -150,22 +156,17 @@ export function fingerprint(
 export const renderNixCacheInfo = (priority: number = CACHE_PRIORITY): string =>
   `StoreDir: /nix/store\nWantMassQuery: 1\nPriority: ${priority}\n`;
 
-export function renderNarInfo(info: NarInfo): string {
-  const lines = [
-    `StorePath: ${info.storePath}`,
-    `URL: ${info.url}`,
-    "Compression: zstd",
-    `FileHash: ${info.fileHash}`,
-    `FileSize: ${info.fileSize}`,
-    `NarHash: ${info.narHash}`,
-    `NarSize: ${info.narSize}`,
-    `References: ${info.references.join(" ")}`,
-    ...(info.deriver ? [`Deriver: ${info.deriver}`] : []),
-    `Sig: ${info.sig}`,
-  ];
-
-  return `${lines.join("\n")}\n`;
-}
+export const renderNarInfo = (info: NarInfo): string =>
+  `StorePath: ${info.storePath}\n` +
+  `URL: ${info.url}\n` +
+  "Compression: zstd\n" +
+  `FileHash: ${info.fileHash}\n` +
+  `FileSize: ${info.fileSize}\n` +
+  `NarHash: ${info.narHash}\n` +
+  `NarSize: ${info.narSize}\n` +
+  `References: ${info.references.join(" ")}\n${
+    info.deriver ? `Deriver: ${info.deriver}\n` : ""
+  }Sig: ${info.sig}\n`;
 
 export class SigningKeyPair {
   public readonly name: string;

@@ -38,7 +38,8 @@ describe("cloudflare.config.ts", () => {
       FIRN_WORKER_NAME: "my-firn",
       FIRN_D1_DATABASE_NAME: "custom-firn-db",
       FIRN_D1_DATABASE_ID: "db-uuid-123",
-      FIRN_CUSTOM_DOMAIN: "https://cache.example.com/, mirror.example.com/path",
+      FIRN_CUSTOM_DOMAIN:
+        "https://cache.example.com/, mirror.example.com/path, HTTPS://extra.example.com?a=1#frag",
       FIRN_OWNERS_JSON: '[{"name":"so1ve"}]',
       FIRN_GITHUB_APP_ID: "12345",
       FIRN_GC_PR_TTL_DAYS: "7",
@@ -48,7 +49,11 @@ describe("cloudflare.config.ts", () => {
     });
 
     expect(worker.name).toBe("my-firn");
-    expect(worker.domains).toEqual(["cache.example.com", "mirror.example.com"]);
+    expect(worker.domains).toEqual([
+      "cache.example.com",
+      "mirror.example.com",
+      "extra.example.com",
+    ]);
     expect(worker.triggers).toEqual([
       expect.objectContaining({ schedule: "0 0,12 * * *" }),
     ]);

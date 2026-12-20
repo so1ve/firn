@@ -1,7 +1,8 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { promisify } from "node:util";
+import path from "node:path";
+import { Transform } from "node:stream";
 import { constants as zlibConstants, createZstdCompress } from "node:zlib";
 
 import type { Logger } from "clerc";
@@ -24,10 +25,84 @@ import type {
 } from "../shared/protocol.ts";
 import { formatBytes, formatDurationMs, formatStorePath } from "./format.ts";
 
-const execFileAsync = promisify(execFile);
 const COMMIT_BATCH_SIZE = 15;
 const PLAN_BATCH_SIZE = 2000;
 const TOKEN_REFRESH_MS = 180_000;
+const pathInfoBatchSize = 500;
+const maxHttpRetries = 5;
+const baseRetryDelayMs = 200;
+const maxRetryDelayMs = 15_000;
+const maxRetryAfterMs = 120_000;
+const maxStderrBytes = 8192;
+const killEscalationMs = 5000;
+const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const storePrefix = "/nix/store/";
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+const isAbortError = (error: unknown): boolean =>
+  error instanceof Error && error.name === "AbortError";
+
+function appendBoundedStderr(current: string, chunk: Buffer): string {
+  const next = current + chunk.toString("utf8");
+
+  return next.length > maxStderrBytes ? next.slice(-maxStderrBytes) : next;
+}
+
+function parseRetryDelayMs(response: Response, attempt: number): number {
+  const header = response.headers.get("retry-after");
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.ceil(seconds * 1000), maxRetryAfterMs);
+    }
+    const dateMs = Date.parse(header) - Date.now();
+    if (Number.isFinite(dateMs) && dateMs > 0) {
+      return Math.min(dateMs, maxRetryAfterMs);
+    }
+  }
+
+  return backoffDelayMs(attempt);
+}
+
+function backoffDelayMs(attempt: number): number {
+  const exp = Math.min(baseRetryDelayMs * 2 ** attempt, maxRetryDelayMs);
+
+  return Math.min(
+    exp + Math.floor(Math.random() * Math.min(exp, 500)),
+    maxRetryDelayMs,
+  );
+}
+
+export async function fetchWithRetry(
+  url: string,
+  init: RequestInit | (() => Promise<RequestInit> | RequestInit),
+): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const requestInit = typeof init === "function" ? await init() : init;
+    let response: Response;
+    try {
+      response = await fetch(url, requestInit);
+    } catch (error) {
+      if (
+        requestInit.signal?.aborted ||
+        isAbortError(error) ||
+        attempt >= maxHttpRetries
+      ) {
+        throw error;
+      }
+      await sleep(backoffDelayMs(attempt));
+
+      continue;
+    }
+    if (!retryableStatuses.has(response.status) || attempt >= maxHttpRetries) {
+      return response;
+    }
+    await response.body?.cancel();
+    await sleep(parseRetryDelayMs(response, attempt));
+  }
+}
 
 export interface PushOptions {
   server: string;
@@ -106,6 +181,35 @@ export function parseNixPathInfoJson(raw: string): NixPathInfo[] {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
+function isDirectStorePath(filePath: string): boolean {
+  if (!filePath.startsWith(storePrefix)) {
+    return false;
+  }
+  const rest = filePath.slice(storePrefix.length);
+
+  return rest.length > 0 && !rest.includes("/");
+}
+
+function resolveInputPath(input: string): string {
+  const normalized = input.replace(/\/+$/, "") || "/";
+  if (isDirectStorePath(normalized)) {
+    return normalized;
+  }
+
+  let current = normalized;
+  for (let hops = 0; hops < 40; hops += 1) {
+    if (isDirectStorePath(current)) {
+      return current;
+    }
+    if (!fs.lstatSync(current).isSymbolicLink()) {
+      return fs.realpathSync(current);
+    }
+    current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+  }
+
+  return fs.realpathSync(current);
+}
+
 async function collectInputPaths(options: PushOptions): Promise<string[]> {
   const raw = [...options.paths];
   if (options.readStdin) {
@@ -118,7 +222,7 @@ async function collectInputPaths(options: PushOptions): Promise<string[]> {
     }
   }
 
-  return [...new Set(raw.map((item) => fs.realpathSync(item)))].sort();
+  return [...new Set(raw.map(resolveInputPath))].sort();
 }
 
 function createCachedToken(
@@ -127,14 +231,24 @@ function createCachedToken(
 ): () => Promise<string> {
   let cached = initial ?? "";
   let issuedAt = initial ? Date.now() : 0;
+  let pending: Promise<string> | null = null;
 
-  return async () => {
-    if (!cached || Date.now() - issuedAt >= TOKEN_REFRESH_MS) {
-      cached = await fetchToken();
-      issuedAt = Date.now();
+  return () => {
+    if (cached && Date.now() - issuedAt < TOKEN_REFRESH_MS) {
+      return Promise.resolve(cached);
     }
+    pending ??= fetchToken()
+      .then((token) => {
+        cached = token;
+        issuedAt = Date.now();
 
-    return cached;
+        return token;
+      })
+      .finally(() => {
+        pending = null;
+      });
+
+    return pending;
   };
 }
 
@@ -173,7 +287,7 @@ function resolveAuth(serverUrl: string, options: PushOptions): AuthMode {
     kind: "oidc",
     getBearer: createCachedToken(async () => {
       const sep = requestUrl.includes("?") ? "&" : "?";
-      const res = await fetch(
+      const res = await fetchWithRetry(
         `${requestUrl}${sep}audience=${encodeURIComponent(serverUrl)}`,
         { headers: { Authorization: `Bearer ${requestToken}` } },
       );
@@ -191,17 +305,18 @@ function resolveAuth(serverUrl: string, options: PushOptions): AuthMode {
 
 async function postJson<TResp>(
   url: string,
-  bearer: string,
+  getBearer: () => Promise<string>,
   body: unknown,
 ): Promise<TResp> {
-  const response = await fetch(url, {
+  const payload = JSON.stringify(body);
+  const response = await fetchWithRetry(url, async () => ({
     method: "POST",
     headers: {
-      "Authorization": `Bearer ${bearer}`,
+      "Authorization": `Bearer ${await getBearer()}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify(body),
-  });
+    body: payload,
+  }));
   if (!response.ok) {
     throw new PushHttpError(
       url,
@@ -334,7 +449,12 @@ async function uploadCompressedNar(
   getPushToken: () => Promise<string>,
   info: NixPathInfo,
   zstdLevel: number,
+  signal?: AbortSignal,
 ) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error("upload aborted");
+  }
+
   const child = spawn("nix-store", ["--dump", info.path], {
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -347,29 +467,38 @@ async function uploadCompressedNar(
   let narSize = 0;
   let stderr = "";
   let childExited = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const narMeter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      narHasher.update(chunk);
+      narSize += chunk.length;
+      callback(null, chunk);
+    },
+  });
 
   child.stderr.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
+    stderr = appendBoundedStderr(stderr, chunk);
   });
-  child.stdout.on("data", (chunk: Buffer) => {
-    narHasher.update(chunk);
-    narSize += chunk.length;
-  });
-  child.stdout.on("error", (err) => compressor.destroy(err));
+  child.stdout.on("error", (err) => narMeter.destroy(err));
+  narMeter.on("error", (err) => compressor.destroy(err));
 
   const childDone = new Promise<void>((resolve, reject) => {
     child.on("error", (err) => {
       childExited = true;
+      clearTimeout(killTimer);
+      narMeter.destroy(err);
       compressor.destroy(err);
       reject(err);
     });
-    child.on("close", (code, signal) => {
+    child.on("close", (code, exitSignal) => {
       childExited = true;
+      clearTimeout(killTimer);
       if (code === 0) {
         resolve();
       } else {
         const detail =
-          code === null ? `killed by ${signal}` : `exited with ${code}`;
+          code === null ? `killed by ${exitSignal}` : `exited with ${code}`;
         reject(
           new Error(
             `nix-store --dump ${info.path} ${detail}: ${stderr.trim()}`,
@@ -380,13 +509,38 @@ async function uploadCompressedNar(
   });
   childDone.catch(() => {});
 
-  child.stdout.pipe(compressor);
+  function cleanup() {
+    narMeter.destroy();
+    compressor.destroy();
+    child.stdout.destroy();
+    if (!childExited) {
+      child.kill();
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          if (!childExited) {
+            child.kill("SIGKILL");
+          }
+        }, killEscalationMs);
+        killTimer.unref();
+      }
+    }
+  }
+  const onAbort = () => cleanup();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  child.stdout.pipe(narMeter).pipe(compressor);
 
   let fileSha256: Buffer | null = null;
   async function* compressedChunks(): AsyncGenerator<Uint8Array> {
     for await (const chunk of compressor as AsyncIterable<Buffer>) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error("upload aborted");
+      }
       fileHasher.update(chunk);
       yield chunk;
+    }
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error("upload aborted");
     }
     await childDone;
     if (narSize !== info.narSize) {
@@ -413,35 +567,48 @@ async function uploadCompressedNar(
       manifestDigest,
     };
   } catch (error) {
-    compressor.destroy();
-    child.stdout.destroy();
-    if (!childExited) {
-      child.kill();
-    }
+    cleanup();
     await childDone.catch(() => {});
 
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
-  fn: (item: T) => Promise<R>,
+  fn: (item: T, signal: AbortSignal) => Promise<R>,
 ): Promise<R[]> {
   const results: R[] = Array.from({ length: items.length });
+  const controller = new AbortController();
   let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+
   await Promise.all(
     Array.from(
       { length: Math.min(Math.max(1, concurrency), items.length) },
       async () => {
-        while (nextIndex < items.length) {
+        while (!hasError && nextIndex < items.length) {
           const idx = nextIndex++;
-          results[idx] = await fn(items[idx]);
+          try {
+            results[idx] = await fn(items[idx], controller.signal);
+          } catch (error) {
+            if (!hasError) {
+              hasError = true;
+              firstError = error;
+              controller.abort(error);
+            }
+          }
         }
       },
     ),
   );
+  if (hasError) {
+    throw firstError;
+  }
 
   return results;
 }
@@ -479,6 +646,174 @@ export function filterReachableFromBuiltOutputs(
   return closure.filter((item) => keep.has(item.path));
 }
 
+const rawToNixPathInfo = (
+  storePath: string,
+  item: RawPathInfo,
+): NixPathInfo => ({
+  path: storePath,
+  storeHash: storeHashFromPath(storePath),
+  narSize: item.narSize,
+  deriver: item.deriver ?? null,
+  ca: item.ca ?? null,
+  references: normalizeReferences(item.references ?? []),
+  signatures: item.signatures ?? [],
+});
+
+async function readPathInfoBatch(
+  paths: readonly string[],
+  onEntry: (info: NixPathInfo) => void,
+): Promise<void> {
+  const child = spawn("nix", ["path-info", "--json", "--recursive", ...paths], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.setEncoding("utf8");
+
+  let childExited = false;
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = appendBoundedStderr(stderr, chunk);
+  });
+
+  const childDone = new Promise<void>((resolve, reject) => {
+    child.on("error", (err) => {
+      childExited = true;
+      reject(err);
+    });
+    child.on("close", (code, exitSignal) => {
+      childExited = true;
+      if (code === 0) {
+        resolve();
+      } else {
+        const detail =
+          code === null ? `killed by ${exitSignal}` : `exited with ${code}`;
+        reject(new Error(`nix path-info ${detail}: ${stderr.trim()}`));
+      }
+    });
+  });
+  childDone.catch(() => {});
+
+  // Stream top-level JSON entries one at a time so huge closures never hit execFile maxBuffer
+  let container: "object" | "array" | null = null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let keyBuf = "";
+  let readingKey = false;
+  let readingValue = false;
+  let valueBuf = "";
+  let itemBuf = "";
+
+  function flushObjectEntry(): void {
+    const rawValue = valueBuf.trim();
+    if (keyBuf && rawValue && rawValue !== "null") {
+      const parsed = JSON.parse(rawValue) as RawPathInfo;
+      onEntry(rawToNixPathInfo(JSON.parse(keyBuf) as string, parsed));
+    }
+    keyBuf = "";
+    valueBuf = "";
+    readingValue = false;
+  }
+
+  function flushArrayItem(): void {
+    const parsed = JSON.parse(itemBuf) as RawPathInfo;
+    if (!parsed.path) {
+      throw new Error("path-info array item missing `path` field");
+    }
+    onEntry(rawToNixPathInfo(parsed.path, parsed));
+    itemBuf = "";
+  }
+
+  function feed(chunk: string): void {
+    for (const ch of chunk) {
+      if (container === null) {
+        if (ch === "{") {
+          container = "object";
+          depth = 1;
+        } else if (ch === "[") {
+          container = "array";
+          depth = 1;
+        } else if (!/\s/.test(ch)) {
+          throw new Error(`unexpected token '${ch}' in nix path-info output`);
+        }
+
+        continue;
+      }
+
+      if (container === "object") {
+        if (readingValue) {
+          if (!inString && depth === 1 && (ch === "," || ch === "}")) {
+            flushObjectEntry();
+            if (ch === "}") {
+              depth = 0;
+            }
+
+            continue;
+          }
+          valueBuf += ch;
+        } else if (readingKey) {
+          keyBuf += ch;
+        } else if (depth === 1 && !inString) {
+          if (ch === '"') {
+            readingKey = true;
+            keyBuf = '"';
+          } else if (ch === ":") {
+            readingValue = true;
+            valueBuf = "";
+          } else if (ch === "}") {
+            depth = 0;
+          }
+        }
+      } else if (depth >= 2) {
+        itemBuf += ch;
+      } else if (!inString && ch === "{") {
+        itemBuf = "{";
+      }
+
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+          readingKey = false;
+        }
+
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{" || ch === "[") {
+        depth += 1;
+      } else if (ch === "}" || ch === "]") {
+        depth -= 1;
+        if (container === "array" && depth === 1 && itemBuf) {
+          flushArrayItem();
+        }
+      }
+    }
+  }
+
+  try {
+    for await (const chunk of child.stdout as AsyncIterable<string>) {
+      feed(chunk);
+    }
+    await childDone;
+  } catch (error) {
+    child.stdout.destroy();
+    if (!childExited) {
+      child.kill();
+    }
+    await childDone.catch(() => {});
+
+    throw error;
+  }
+  if (container === null || depth !== 0) {
+    throw new Error("truncated JSON in nix path-info output");
+  }
+}
+
 export async function runPush(options: PushOptions): Promise<void> {
   const log = options.log ?? createLogger();
   const { theme } = log;
@@ -490,12 +825,19 @@ export async function runPush(options: PushOptions): Promise<void> {
     return;
   }
 
-  const { stdout } = await execFileAsync(
-    "nix",
-    ["path-info", "--json", "--recursive", ...rawPaths],
-    { maxBuffer: 64 * 1024 * 1024 },
+  // Batch path-info calls to stay under OS ARG_MAX limits on large closures
+  const closureByPath = new Map<string, NixPathInfo>();
+  for (let i = 0; i < rawPaths.length; i += pathInfoBatchSize) {
+    await readPathInfoBatch(
+      rawPaths.slice(i, i + pathInfoBatchSize),
+      (item) => {
+        closureByPath.set(item.path, item);
+      },
+    );
+  }
+  const rawClosure = [...closureByPath.values()].sort((a, b) =>
+    a.path.localeCompare(b.path),
   );
-  const rawClosure = parseNixPathInfoJson(stdout);
   const closure = options.excludeUnreferencedFods
     ? filterReachableFromBuiltOutputs(rawClosure, new Set(rawPaths))
     : rawClosure;
@@ -528,21 +870,23 @@ export async function runPush(options: PushOptions): Promise<void> {
   const auth = resolveAuth(serverUrl, options);
 
   let plan!: PlanResponse;
-  const missingHashes: string[] = [];
+  const missingHashes = new Set<string>();
   for (let i = 0; i < candidates.length; i += PLAN_BATCH_SIZE) {
     const slice = candidates.slice(i, i + PLAN_BATCH_SIZE);
     const pagePlan = await postJson<PlanResponse>(
       `${serverUrl}/api/v1/uploads/plan`,
-      await auth.getBearer(),
+      auth.getBearer,
       {
         owner: options.owner,
         store_paths: slice.map((item) => item.path),
       } satisfies PlanRequest,
     );
     plan = pagePlan;
-    missingHashes.push(...pagePlan.missing);
+    for (const hash of pagePlan.missing) {
+      missingHashes.add(hash);
+    }
   }
-  plan = { ...plan, missing: missingHashes };
+  plan = { ...plan, missing: [...missingHashes] };
 
   const alreadyCached = candidates.length - plan.missing.length;
   const planMeta = [
@@ -576,15 +920,25 @@ export async function runPush(options: PushOptions): Promise<void> {
       : createCachedToken(async () => {
           const refreshed = await postJson<PlanResponse>(
             `${serverUrl}/api/v1/uploads/plan`,
-            await auth.getBearer(),
+            auth.getBearer,
             { owner: options.owner, store_paths: [] } satisfies PlanRequest,
           );
+          if (!refreshed.ghcr_token) {
+            throw new Error("upload plan response did not include ghcr_token");
+          }
 
-          return refreshed.ghcr_token!;
+          return refreshed.ghcr_token;
         }, plan.ghcr_token);
 
   const byHash = new Map(candidates.map((item) => [item.storeHash, item]));
-  const missingInfos = plan.missing.map((hash) => byHash.get(hash)!);
+  const missingInfos = plan.missing.map((hash) => {
+    const info = byHash.get(hash);
+    if (!info) {
+      throw new Error(`upload plan returned unknown store hash '${hash}'`);
+    }
+
+    return info;
+  });
   const batches = groupByDependencyOrder(missingInfos, COMMIT_BATCH_SIZE);
 
   let uploadedCount = 0;
@@ -597,13 +951,14 @@ export async function runPush(options: PushOptions): Promise<void> {
     const entries = await mapWithConcurrency(
       chunk,
       options.jobs,
-      async (info): Promise<CommitEntry> => {
+      async (info, signal): Promise<CommitEntry> => {
         const uploaded = await uploadCompressedNar(
           oci,
           plan.ghcr_repository,
           getPushToken,
           info,
           options.zstdLevel,
+          signal,
         );
         const blobDigest = encodeHex(uploaded.fileSha256);
 
@@ -630,7 +985,7 @@ export async function runPush(options: PushOptions): Promise<void> {
 
     const committed = await postJson<CommitResponse>(
       `${serverUrl}/api/v1/uploads/commit`,
-      await auth.getBearer(),
+      auth.getBearer,
       { owner: options.owner, entries } satisfies CommitRequest,
     );
     totalCommitted += committed.committed;

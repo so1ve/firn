@@ -10,14 +10,24 @@ import { describe, expect, it, vi } from "vitest";
 import manifest from "../../package.json" with { type: "json" };
 import type { NixPathInfo } from "../cli/push.ts";
 import {
+  fetchWithRetry,
   filterReachableFromBuiltOutputs,
   groupByDependencyOrder,
 } from "../cli/push.ts";
 import { resolveEnvWithFiles, startNodeServer } from "../entry/node.ts";
 import { createWebApp } from "../entry/web.ts";
-import { MAIN_SCOPE, prScope } from "../shared/format.ts";
-import { SigningKeyPair, unixNow } from "../shared/nix-format.ts";
-import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
+import { MAIN_SCOPE, formatDurationMs, prScope } from "../shared/format.ts";
+import {
+  SigningKeyPair,
+  normalizeReferences,
+  storePathBasename,
+  unixNow,
+} from "../shared/nix-format.ts";
+import {
+  DEFAULT_UPLOAD_CHUNK_SIZE,
+  OciClient,
+  OciHttpError,
+} from "../shared/oci.ts";
 import { createApp, isDatabaseOverloadedError } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { openLibsql, resolveLibsqlEndpoint } from "./db/libsql.ts";
@@ -33,6 +43,7 @@ import {
   commitEntries,
   deleteBlobIfUnreferenced,
   deleteBlobsIfUnreferenced,
+  deletePrScope,
   deleteStorePaths,
   evictExpiredPrScopes,
   evictStaleMainPaths,
@@ -42,6 +53,8 @@ import {
   listStorePaths,
   listUnreferencedBlobs,
   markBlobGcBlocked,
+  saveGcPackageCursor,
+  shiftGcPackageCursor,
 } from "./db.ts";
 import { createMockHranaServer } from "./hrana-test-helper.ts";
 
@@ -58,10 +71,14 @@ describe("portable Firn server & database adapters", () => {
       "0003_query_indexes.sql",
       "0004_drop_redundant_indexes.sql",
       "0005_gc_perf.sql",
+      "0006_gc_package_cursors.sql",
+      "0007_wave2_gc_indexes.sql",
     ]);
     expect(migrations.every((m) => m.statements.length > 0)).toBeTruthy();
 
-    const perfMigration = migrations.at(-1)!;
+    const perfMigration = migrations.find(
+      (m) => m.name === "0005_gc_perf.sql",
+    )!;
 
     expect(
       perfMigration.statements.some(
@@ -70,6 +87,37 @@ describe("portable Firn server & database adapters", () => {
           stmt.includes("UPDATE blobs SET ref_count") &&
           stmt.endsWith("END"),
       ),
+    ).toBeTruthy();
+
+    const cursorMigration = migrations.find(
+      (m) => m.name === "0006_gc_package_cursors.sql",
+    )!;
+
+    expect(
+      cursorMigration.statements.some((stmt) =>
+        stmt.includes("idx_blobs_unreferenced"),
+      ),
+    ).toBeTruthy();
+    expect(
+      cursorMigration.statements.some((stmt) =>
+        stmt.includes("gc_package_cursors"),
+      ),
+    ).toBeTruthy();
+
+    const wave2Migration = migrations.find(
+      (m) => m.name === "0007_wave2_gc_indexes.sql",
+    )!;
+
+    expect(
+      wave2Migration.statements.some((stmt) =>
+        stmt.includes("idx_store_paths_scope_accessed"),
+      ),
+    ).toBeTruthy();
+    expect(
+      wave2Migration.statements.some((stmt) => stmt.includes("commit_epoch")),
+    ).toBeTruthy();
+    expect(
+      wave2Migration.statements.some((stmt) => stmt.includes("blobs_epoch")),
     ).toBeTruthy();
   });
 
@@ -182,7 +230,7 @@ describe("portable Firn server & database adapters", () => {
           storeHash: hash,
           query: null,
         }),
-      ).resolves.toBe(1);
+      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: hash }]);
       await expect(getNarInfo(db, MAIN_SCOPE, hash)).resolves.toBeNull();
 
       const unref = await listUnreferencedBlobs(db, "so1ve");
@@ -213,6 +261,10 @@ describe("portable Firn server & database adapters", () => {
     });
     expect(resolveLibsqlEndpoint("libsql://host:8080?tls=1")).toEqual({
       url: "https://host:8080",
+      authToken: undefined,
+    });
+    expect(resolveLibsqlEndpoint("libsql://example.com?TLS=0")).toEqual({
+      url: "http://example.com",
       authToken: undefined,
     });
     expect(resolveLibsqlEndpoint("ws://127.0.0.1:8080")).toEqual({
@@ -463,6 +515,8 @@ describe("portable Firn server & database adapters", () => {
       const secretPath = path.join(tmpDir, "secret.key");
       const publicPath = path.join(tmpDir, "public.key");
       const dbPath = path.join(tmpDir, "cli.db");
+      fs.writeFileSync(secretPath, "stale", { mode: 0o644 });
+      fs.chmodSync(secretPath, 0o644);
 
       const [
         versionOut,
@@ -523,7 +577,7 @@ describe("portable Firn server & database adapters", () => {
         /^cache\.cli-test-1:/,
       );
       expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
-      expect(migrateOut.stdout).toContain("Applied 5 migration(s)");
+      expect(migrateOut.stdout).toContain("Applied 7 migration(s)");
 
       const runCliError = (
         args: string[],
@@ -1506,10 +1560,23 @@ describe("portable Firn server & database adapters", () => {
         },
       };
       await listStorePaths(inspectAllDb, "so1ve", null, 50, null, "accessed");
+      await listStorePaths(
+        inspectAllDb,
+        null,
+        MAIN_SCOPE,
+        50,
+        null,
+        "accessed",
+      );
+      await listUnreferencedBlobs(inspectAllDb, "so1ve", 101);
 
-      expect(ownerPlans).toHaveLength(1);
+      expect(ownerPlans).toHaveLength(3);
       expect(ownerPlans[0]).toContain("idx_store_paths_accessed");
       expect(ownerPlans[0]).not.toContain("USE TEMP B-TREE");
+      expect(ownerPlans[1]).toContain("idx_store_paths_scope_accessed");
+      expect(ownerPlans[1]).not.toContain("USE TEMP B-TREE");
+      expect(ownerPlans[2]).toContain("idx_blobs_unreferenced");
+      expect(ownerPlans[2]).not.toContain("USE TEMP B-TREE");
     } finally {
       db.close();
     }
@@ -1629,7 +1696,7 @@ describe("portable Firn server & database adapters", () => {
           storeHash: null,
           query: "lib_tools",
         }),
-      ).resolves.toBe(1);
+      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: h1 }]);
       await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
       await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
 
@@ -1676,6 +1743,623 @@ describe("portable Firn server & database adapters", () => {
       );
 
       expect(updatedBlob?.ghcr_version_id).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("validates shared formats, store path names, config secrets, and Node/Web startup guards", async () => {
+    expect(formatDurationMs(59_949)).toBe("59.9s");
+    expect(formatDurationMs(59_950)).toBe("1m0s");
+    expect(formatDurationMs(119_500)).toBe("2m0s");
+
+    const hashA = "a".repeat(32);
+    const hashB = "b".repeat(32);
+    for (const bad of [" ", "\n", "\r", "\0", "\u007F", "é"]) {
+      expect(() =>
+        storePathBasename(`/nix/store/${hashA}-bad${bad}name`),
+      ).toThrow(/invalid Nix store path/);
+    }
+
+    expect(
+      normalizeReferences([
+        `/nix/store/${hashB}-z`,
+        `${hashA}-a`,
+        `${hashB}-z`,
+      ]),
+    ).toEqual([`${hashA}-a`, `${hashB}-z`]);
+
+    const mainKey = await SigningKeyPair.generate("cache.guard-1");
+    const prKey = await SigningKeyPair.generate("cache.guard-pr-1");
+    const baseEnv = {
+      PUBLIC_BASE_URL: "https://cache.guard",
+      OWNERS_JSON: JSON.stringify([
+        { name: "so1ve", owner_type: "user", github_owner_id: 1 },
+      ]),
+      MAIN_SIGNING_KEY: mainKey.secretString(),
+      PR_SIGNING_KEY: prKey.secretString(),
+    };
+
+    const trimmed = await loadConfig({
+      ...baseEnv,
+      GHCR_REGISTRY_URL: "  ",
+      GITHUB_API_URL: "  ",
+      GITHUB_OIDC_ISSUER: "  ",
+    });
+
+    expect(trimmed.registryUrl).toBe("https://ghcr.io");
+    expect(trimmed.githubApiUrl).toBe("https://api.github.com");
+    expect(trimmed.oidcIssuer).toBe(
+      "https://token.actions.githubusercontent.com",
+    );
+
+    await expect(
+      loadConfig({ ...baseEnv, MANUAL_TOKENS_JSON: "[]" }),
+    ).rejects.toThrow(/must be an object/);
+
+    for (const badTokens of ['{"so1ve":[null]}', '{"so1ve":[false]}']) {
+      await expect(
+        loadConfig({ ...baseEnv, MANUAL_TOKENS_JSON: badTokens }),
+      ).rejects.toThrow(/entries must be strings/);
+    }
+    for (const [ownerPatch, pattern] of [
+      [{ owner_type: "team" }, /invalid owner_type/],
+      [{ github_owner_id: 0 }, /invalid github_owner_id/],
+      [{ github_installation_id: 0 }, /invalid github_installation_id/],
+      [{ package_template: "../{repo}" }, /invalid package_template/],
+      [{ manual_push_package: "../bad" }, /invalid manual_push_package/],
+    ] as const) {
+      await expect(
+        loadConfig({
+          ...baseEnv,
+          OWNERS_JSON: JSON.stringify([
+            {
+              name: "so1ve",
+              owner_type: "user",
+              github_owner_id: 1,
+              ...ownerPatch,
+            },
+          ]),
+        }),
+      ).rejects.toThrow(pattern);
+    }
+
+    for (const [envPatch, pattern] of [
+      [{ PORT: "8787abc" }, /invalid PORT/],
+      [{ PORT: "70000" }, /invalid PORT/],
+      [{ GC_INTERVAL_MINUTES: "-1" }, /invalid GC_INTERVAL_MINUTES/],
+      [{ GC_INTERVAL_MINUTES: "10m" }, /invalid GC_INTERVAL_MINUTES/],
+    ] as const) {
+      await expect(
+        startNodeServer({
+          env: { ...baseEnv, ...envPatch },
+          dbPath: ":memory:",
+        }),
+      ).rejects.toThrow(pattern);
+    }
+
+    const webApp = createWebApp({
+      ...baseEnv,
+      LIBSQL_URL: "libsql://close-race.turso.test",
+    });
+    const pendingReq = webApp.fetch(
+      new Request("https://cache.guard/api/v1/public-keys"),
+    );
+    webApp.close();
+    const closedRes = await pendingReq;
+
+    expect(closedRes.status).toBe(500);
+    await expect(closedRes.text()).resolves.toContain(
+      "web app closed during initialization",
+    );
+
+    const recoveredRes = await webApp.fetch(
+      new Request("https://cache.guard/api/v1/public-keys"),
+    );
+
+    expect(recoveredRes.status).toBe(200);
+
+    webApp.close();
+  });
+
+  it("preserves SQLite batch error on auto-rollback and handles fetchWithRetry and OCI edge cases", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      await db.run(
+        "CREATE TABLE items (x INTEGER NOT NULL UNIQUE ON CONFLICT ROLLBACK)",
+      );
+
+      await expect(
+        db.batch([
+          { sql: "INSERT INTO items (x) VALUES (?1)", params: [1] },
+          { sql: "INSERT INTO items (x) VALUES (?1)", params: [1] },
+        ]),
+      ).rejects.toThrow(/UNIQUE constraint failed/);
+    } finally {
+      db.close();
+    }
+
+    const originalFetch = globalThis.fetch;
+    try {
+      let attempt = 0;
+      const seenAuths: (string | null)[] = [];
+      vi.stubGlobal(
+        "fetch",
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = new Request(input, init);
+          attempt += 1;
+          seenAuths.push(req.headers.get("authorization"));
+          if (attempt === 1) {
+            return new Response("slow down", {
+              status: 429,
+              headers: { "Retry-After": "0" },
+            });
+          }
+
+          return new Response("ok", { status: 200 });
+        },
+      );
+      const retried = await fetchWithRetry("https://retry.mock/op", () => ({
+        headers: { Authorization: `Bearer tok-${attempt + 1}` },
+      }));
+
+      expect(retried.status).toBe(200);
+      expect(seenAuths).toEqual(["Bearer tok-1", "Bearer tok-2"]);
+
+      for (const status of [400, 401, 403, 404]) {
+        let calls = 0;
+        vi.stubGlobal("fetch", async () => {
+          calls += 1;
+
+          return new Response("no", { status });
+        });
+        const res = await fetchWithRetry("https://retry.mock/no", {});
+
+        expect(res.status).toBe(status);
+        expect(calls).toBe(1);
+      }
+
+      vi.useFakeTimers();
+      try {
+        let calls = 0;
+        vi.stubGlobal("fetch", async () => {
+          calls += 1;
+
+          return new Response("unavailable", {
+            status: 503,
+            headers: { "Retry-After": "0" },
+          });
+        });
+        const exhaustedPromise = fetchWithRetry("https://retry.mock/down", {});
+        await vi.runAllTimersAsync();
+        const exhausted = await exhaustedPromise;
+
+        expect(exhausted.status).toBe(503);
+        expect(calls).toBe(6);
+
+        let ociCalls = 0;
+        vi.stubGlobal("fetch", async () => {
+          ociCalls += 1;
+          if (ociCalls === 1) {
+            return new Response("rate limited", {
+              status: 429,
+              headers: { "Retry-After": "   " },
+            });
+          }
+
+          return new Response(null, { status: 200 });
+        });
+        const oci = new OciClient("https://ghcr.mock");
+        const redirectPromise = oci.resolveBlobRedirect(
+          "so1ve/demo",
+          "a".repeat(64),
+          "tok",
+        );
+        await vi.advanceTimersByTimeAsync(10);
+
+        expect(ociCalls).toBe(1);
+
+        const redirectError = redirectPromise.then(
+          () => null,
+          (error: unknown) =>
+            error instanceof Error ? error.message : String(error),
+        );
+        await vi.advanceTimersByTimeAsync(1000);
+
+        await expect(redirectError).resolves.toMatch(/expected redirect/);
+        expect(ociCalls).toBe(2);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const oci = new OciClient("https://ghcr.mock");
+      for (const badManifest of [
+        { layers: "not-an-array" },
+        { layers: [{ digest: 123, size: 3 }] },
+      ]) {
+        vi.stubGlobal("fetch", async () => Response.json(badManifest));
+
+        await expect(
+          oci.verifyManifestAndBlob(
+            "so1ve/demo",
+            `sha256:${"a".repeat(64)}`,
+            "b".repeat(64),
+            3,
+            "tok",
+          ),
+        ).rejects.toThrow(/does not reference layer/);
+      }
+
+      const payload = Uint8Array.from({ length: 15 }, (_, i) => i + 1);
+      const digestHex = createHash("sha256").update(payload).digest("hex");
+      const patchRanges: string[] = [];
+      async function* twoChunks() {
+        yield payload.subarray(0, 10);
+        yield payload.subarray(10);
+      }
+      vi.stubGlobal(
+        "fetch",
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = new Request(input, init);
+          const url = new URL(req.url);
+          if (req.method === "HEAD") {
+            return new Response(null, { status: 200 });
+          }
+          if (req.method === "POST") {
+            return new Response(null, {
+              status: 202,
+              headers: { Location: "/v2/so1ve/demo/blobs/uploads/q" },
+            });
+          }
+          if (req.method === "PATCH") {
+            patchRanges.push(req.headers.get("content-range")!);
+
+            return new Response(null, {
+              status: 202,
+              headers: { Location: "/v2/so1ve/demo/blobs/uploads/q" },
+            });
+          }
+          if (req.method === "PUT" && url.pathname.includes("/uploads/")) {
+            return new Response(null, { status: 201 });
+          }
+          if (req.method === "PUT" && url.pathname.includes("/manifests/")) {
+            return new Response(null, {
+              status: 201,
+              headers: {
+                "docker-content-digest": `  SHA256:${"ABCD".repeat(16)}  `,
+              },
+            });
+          }
+
+          throw new Error(`unexpected ${req.method} ${req.url}`);
+        },
+      );
+      const uploaded = await oci.uploadNarStream(
+        "so1ve/demo",
+        "tok",
+        twoChunks(),
+        () => digestHex,
+        10,
+      );
+
+      expect(patchRanges).toEqual(["0-9", "10-14"]);
+      expect(uploaded.manifestDigest).toBe(`sha256:${"abcd".repeat(16)}`);
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it("handles Wave 2 DB epochs, chunked commits, cursor monotonicity, migration lock, retry errors, and OCI session cancel", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      const [runA, runB] = await Promise.all([
+        applyMigrations(db),
+        applyMigrations(db),
+      ]);
+
+      expect(runA.length + runB.length).toBe(loadMigrations().length);
+      await expect(
+        db.first("SELECT * FROM _firn_migration_lock"),
+      ).resolves.toBeNull();
+
+      const zeroHash =
+        "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+      function makeEntry(index: number, now: number, narSize = 100) {
+        const hash = String(index).padStart(32, "a");
+
+        return {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          prInfo: null,
+          ghcrPackage: "chunk-cache",
+          manifestDigest: `sha256:${String(index).padStart(64, "b")}`,
+          blobDigest: String(index).padStart(64, "c"),
+          fileSize: 100,
+          storeHash: hash,
+          storePath: `/nix/store/${hash}-pkg-${index}`,
+          narHash: zeroHash,
+          narSize,
+          fileHash: zeroHash,
+          deriver: null,
+          references: [],
+          signature: "sig",
+          now,
+        };
+      }
+
+      const initialBatch = Array.from({ length: 45 }, (_, i) =>
+        makeEntry(i + 1, 1000),
+      );
+      const initialResult = await commitEntries(db, initialBatch);
+
+      expect(initialResult).toEqual({ committed: 45, overwritten: [] });
+
+      // Same-second overwrite returns exact pre-existing key and excludes new insert
+      const overwriteResult = await commitEntries(db, [
+        makeEntry(1, 1000, 200),
+        makeEntry(46, 1000),
+      ]);
+
+      expect(overwriteResult).toEqual({
+        committed: 2,
+        overwritten: [
+          { scope: MAIN_SCOPE, storeHash: String(1).padStart(32, "a") },
+        ],
+      });
+
+      // evictStaleMainPaths aborts delete when commit_epoch increments after closure read
+      let bumped = false;
+      const raceDb: typeof db = {
+        ...db,
+        async batch(stmts) {
+          if (!bumped) {
+            bumped = true;
+            await commitEntries(db, [makeEntry(47, 5000)]);
+          }
+
+          return db.batch(stmts);
+        },
+      };
+
+      await expect(evictStaleMainPaths(raceDb, 2000, false)).resolves.toBe(0);
+      await expect(
+        getNarInfo(db, MAIN_SCOPE, String(2).padStart(32, "a")),
+      ).resolves.not.toBeNull();
+
+      // saveGcPackageCursor ignores older scan_started_at; shiftGcPackageCursor checks scan_started_at
+      await saveGcPackageCursor(db, "so1ve", "demo-cache", 200, 500);
+      await saveGcPackageCursor(db, "so1ve", "demo-cache", 100, 400);
+      await shiftGcPackageCursor(db, "so1ve", "demo-cache", 50, 400);
+
+      await expect(
+        db.first<{ next_offset: number; scan_started_at: number }>(
+          "SELECT next_offset, scan_started_at FROM gc_package_cursors WHERE owner_id = 'so1ve' AND ghcr_package = 'demo-cache'",
+        ),
+      ).resolves.toEqual({ next_offset: 200, scan_started_at: 500 });
+
+      await shiftGcPackageCursor(db, "so1ve", "demo-cache", 50, 500);
+
+      await expect(
+        db.first<{ next_offset: number }>(
+          "SELECT next_offset FROM gc_package_cursors WHERE owner_id = 'so1ve' AND ghcr_package = 'demo-cache'",
+        ),
+      ).resolves.toEqual({ next_offset: 150 });
+
+      // deletePrScope returns deleted StorePathKey[] atomically over mock Hrana (wantRows)
+      const hrana = createMockHranaServer(db);
+      const hranaFetch = (async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) =>
+        hrana.handleRequest(
+          input instanceof Request ? input : new Request(input, init),
+        )) as typeof globalThis.fetch;
+      const libsql = openLibsql(
+        "libsql://mock.turso.test",
+        undefined,
+        hranaFetch,
+      );
+      try {
+        const prHash = "d".repeat(32);
+        const scope = prScope("so1ve", "demo", 12);
+        await commitEntries(libsql, [
+          {
+            ...makeEntry(99, 1000),
+            scope,
+            prInfo: { repo: "demo", number: 12 },
+            storeHash: prHash,
+            storePath: `/nix/store/${prHash}-pr-item`,
+          },
+        ]);
+
+        await expect(
+          deletePrScope(libsql, "so1ve", "demo", 12),
+        ).resolves.toEqual([{ scope, storeHash: prHash }]);
+      } finally {
+        libsql.close();
+      }
+    } finally {
+      db.close();
+    }
+
+    const originalFetch = globalThis.fetch;
+    try {
+      vi.useFakeTimers();
+      try {
+        // fetchWithRetry retries transient network error and honors Retry-After > 15s
+        let netCalls = 0;
+        vi.stubGlobal("fetch", async () => {
+          netCalls += 1;
+          if (netCalls === 1) {
+            throw new TypeError("fetch failed");
+          }
+          if (netCalls === 2) {
+            return new Response("wait", {
+              status: 429,
+              headers: { "Retry-After": "30" },
+            });
+          }
+
+          return new Response("ok", { status: 200 });
+        });
+        const retryPromise = fetchWithRetry("https://retry.mock/net", {});
+        await vi.advanceTimersByTimeAsync(1000);
+
+        expect(netCalls).toBe(2);
+
+        await vi.advanceTimersByTimeAsync(28_000);
+
+        expect(netCalls).toBe(2);
+
+        await vi.advanceTimersByTimeAsync(2000);
+
+        await expect(retryPromise).resolves.toMatchObject({ status: 200 });
+        expect(netCalls).toBe(3);
+
+        // #putBlob cancels session on retryable PUT status, non-retryable PUT status, and fetch throw
+        for (const [mode, expectError, minDeletes, minPuts] of [
+          ["retryable", false, 1, 2],
+          ["fatal", true, 1, 1],
+          ["throw", true, 1, 1],
+        ] as const) {
+          let deletedSessions = 0;
+          let putCalls = 0;
+          vi.stubGlobal(
+            "fetch",
+            async (input: RequestInfo | URL, init?: RequestInit) => {
+              const req = new Request(input, init);
+              const url = new URL(req.url);
+              if (req.method === "HEAD") {
+                return new Response(null, { status: 404 });
+              }
+              if (req.method === "POST") {
+                return new Response(null, {
+                  status: 202,
+                  headers: { Location: "/v2/so1ve/demo/blobs/uploads/s1" },
+                });
+              }
+              if (req.method === "DELETE") {
+                deletedSessions += 1;
+
+                return new Response(null, { status: 204 });
+              }
+              if (req.method === "PUT" && url.pathname.includes("/uploads/")) {
+                putCalls += 1;
+                if (mode === "throw") {
+                  throw new TypeError("socket reset");
+                }
+                if (mode === "fatal") {
+                  return new Response("bad request", { status: 400 });
+                }
+
+                return putCalls === 1
+                  ? new Response("busy", {
+                      status: 503,
+                      headers: { "Retry-After": "0" },
+                    })
+                  : new Response(null, { status: 201 });
+              }
+              if (
+                req.method === "PUT" &&
+                url.pathname.includes("/manifests/")
+              ) {
+                return new Response(null, {
+                  status: 201,
+                  headers: {
+                    "docker-content-digest": `sha256:${"e".repeat(64)}`,
+                  },
+                });
+              }
+
+              throw new Error(`unexpected ${req.method} ${req.url}`);
+            },
+          );
+          const oci = new OciClient("https://ghcr.mock");
+          async function* oneChunk() {
+            yield new Uint8Array([1, 2, 3]);
+          }
+          const uploadPromise = oci.uploadNarStream(
+            "so1ve/demo",
+            "tok",
+            oneChunk(),
+            () => "a".repeat(64),
+          );
+          const outcome = uploadPromise.then(
+            () => null,
+            (error: unknown) =>
+              error instanceof Error ? error.message : String(error),
+          );
+          await vi.runAllTimersAsync();
+          const errText = await outcome;
+
+          expect(errText !== null).toBe(expectError);
+          expect(putCalls).toBeGreaterThanOrEqual(minPuts);
+          expect(deletedSessions).toBeGreaterThanOrEqual(minDeletes);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const oci = new OciClient("https://ghcr.mock");
+      vi.stubGlobal(
+        "fetch",
+        async () => new Response("denied", { status: 403 }),
+      );
+
+      await expect(
+        oci.verifyManifestAndBlob(
+          "so1ve/demo",
+          `sha256:${"a".repeat(64)}`,
+          "b".repeat(64),
+          3,
+          "tok",
+        ),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof OciHttpError && err.status === 403,
+      );
+
+      vi.stubGlobal(
+        "fetch",
+        async () => new Response("missing", { status: 404 }),
+      );
+
+      await expect(
+        oci.resolveBlobRedirect("so1ve/demo", "b".repeat(64), "tok"),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof OciHttpError && err.status === 404,
+      );
+    } finally {
+      vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it("preserves a second runner's migration lock when the first runner loses ownership", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      let hijacked = false;
+      const hijackedDb: typeof db = {
+        ...db,
+        async run(sql, params) {
+          if (!hijacked && sql.includes("UPDATE _firn_migration_lock")) {
+            hijacked = true;
+            await db.run(
+              "UPDATE _firn_migration_lock SET owner = 'second-runner', expires_at = ?1 WHERE id = 1",
+              [unixNow() + 60],
+            );
+          }
+
+          return db.run(sql, params);
+        },
+      };
+
+      await expect(applyMigrations(hijackedDb)).rejects.toThrow(
+        /lost migration lock/,
+      );
+      await expect(
+        db.first<{ owner: string }>(
+          "SELECT owner FROM _firn_migration_lock WHERE id = 1",
+        ),
+      ).resolves.toEqual({ owner: "second-runner" });
     } finally {
       db.close();
     }

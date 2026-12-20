@@ -120,7 +120,6 @@ pre,
 }
 input:focus,
 select:focus {
-  outline: none;
   border-color: var(--accent);
 }
 

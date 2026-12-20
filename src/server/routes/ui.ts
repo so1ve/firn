@@ -12,9 +12,15 @@ import {
   listStorePaths,
 } from "../db.ts";
 import { log } from "../log.ts";
-import { renderDashboardPage, renderPathRows } from "../ui/page.ts";
+import {
+  renderDashboardPage,
+  renderOverviewFragments,
+  renderPathRows,
+} from "../ui/page.ts";
 
 const DASHBOARD_CACHE_MAX_AGE = 60;
+const dashboardCsp =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 function dashboardCacheKeyForUrl(rawUrl: string): Request {
   const url = new URL(rawUrl);
@@ -26,9 +32,11 @@ export async function handleDashboard(
   c: Context<AppBindings>,
 ): Promise<Response> {
   const reqCacheControl = c.req.header("cache-control")?.toLowerCase() ?? "";
+  const reqPragma = c.req.header("pragma")?.toLowerCase() ?? "";
   const bypassCache =
     reqCacheControl.includes("no-store") ||
-    reqCacheControl.includes("no-cache");
+    reqCacheControl.includes("no-cache") ||
+    reqPragma.includes("no-cache");
   const edgeCache = c.get("edgeCache");
   const cacheKey = edgeCache ? dashboardCacheKeyForUrl(c.req.url) : null;
   if (edgeCache && cacheKey && !bypassCache) {
@@ -63,6 +71,10 @@ export async function handleDashboard(
     200,
     {
       "Cache-Control": `public, max-age=${DASHBOARD_CACHE_MAX_AGE}`,
+      "Content-Security-Policy": dashboardCsp,
+      "Referrer-Policy": "same-origin",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
     },
   );
   if (edgeCache && cacheKey) {
@@ -97,16 +109,51 @@ export async function respondWithStorePaths(
       : 50;
 
   const items = await listStorePaths(db, owner, scope, limit, query, sort);
+  const sharedHeaders = {
+    "Cache-Control": "no-store",
+    "Vary": "Accept",
+    "X-Content-Type-Options": "nosniff",
+  };
   if (c.req.header("accept")?.includes("text/html")) {
     const adminEnabled = c.get("config").adminToken !== null;
 
     return c.html(renderPathRows(items, unixNow(), adminEnabled), 200, {
+      ...sharedHeaders,
       "X-Firn-Count": String(items.length),
     });
   }
 
-  return c.json(items);
+  return c.json(items, 200, sharedHeaders);
 }
 
 export const handlePublicPaths = (c: Context<AppBindings>) =>
   respondWithStorePaths(c, 200, c.get("readDb"));
+
+export async function handlePublicOverview(
+  c: Context<AppBindings>,
+): Promise<Response> {
+  const config = c.get("config");
+  const db = c.get("db");
+  const [cache, owners, prs] = await Promise.all([
+    cacheStats(db),
+    listOwnerSummaries(db, config.ownersByName.values()),
+    listPrScopes(db, null),
+  ]);
+
+  return c.json(
+    renderOverviewFragments({
+      publicBaseUrl: config.publicBaseUrl,
+      adminEnabled: config.adminToken !== null,
+      gc: config.gc,
+      ...cache,
+      owners,
+      prs,
+      now: unixNow(),
+    }),
+    200,
+    {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  );
+}

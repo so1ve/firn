@@ -13,6 +13,7 @@ import {
 } from "../db.ts";
 import { runGc } from "../gc.ts";
 import { extractBearerToken, timingSafeEqualString } from "../github.ts";
+import { invalidateNarInfoCache, invalidateNarInfoKeys } from "./cache.ts";
 import { respondWithStorePaths } from "./ui.ts";
 
 export async function requireAdmin(
@@ -65,7 +66,7 @@ export async function handleAdminDeletePaths(
   c: Context<AppBindings>,
 ): Promise<Response> {
   const owner = parseOwnerQuery(c);
-  const scope = c.req.query("scope") || null;
+  const scope = c.req.query("scope")?.trim() || null;
   const query = c.req.query("q")?.trim() || null;
   const hash = c.req.query("hash")?.trim() || null;
   if (hash) {
@@ -82,14 +83,15 @@ export async function handleAdminDeletePaths(
     );
   }
 
-  return c.json({
-    removed: await deleteStorePaths(c.get("db"), {
-      ownerId: owner,
-      scope,
-      storeHash: hash,
-      query,
-    }),
+  const removed = await deleteStorePaths(c.get("db"), {
+    ownerId: owner,
+    scope,
+    storeHash: hash,
+    query,
   });
+  invalidateNarInfoCache(c, removed);
+
+  return c.json({ removed: removed.length });
 }
 
 export const handleAdminListPrs = async (
@@ -102,17 +104,27 @@ export async function handleAdminDeletePr(
 ): Promise<Response> {
   const { owner, repo, prNumber } = parsePrParams(c, 400);
   const removed = await deletePrScope(c.get("db"), owner, repo, prNumber);
+  invalidateNarInfoCache(c, removed);
 
-  return c.json({ owner, repo, pr_number: prNumber, removed });
+  return c.json({ owner, repo, pr_number: prNumber, removed: removed.length });
 }
 
-export const handleAdminGc = async (
+export async function handleAdminGc(
   c: Context<AppBindings>,
-): Promise<Response> =>
-  c.json(
-    await runGc(
-      c.get("db"),
-      c.get("config"),
-      c.req.query("dry_run") === "true",
-    ),
+): Promise<Response> {
+  const config = c.get("config");
+  const edgeCache = c.get("edgeCache");
+  const dryRun = c.req.query("dry_run") === "true";
+
+  return c.json(
+    await runGc(c.get("db"), config, dryRun, {
+      ...(edgeCache?.delete
+        ? {
+            onPathsEvicted: (keys) =>
+              invalidateNarInfoKeys(edgeCache, config.publicBaseUrl, keys) ??
+              undefined,
+          }
+        : {}),
+    }),
   );
+}

@@ -1,4 +1,4 @@
-import type { Row, StmtResult } from "@libsql/hrana-client";
+import type { Row, RowsResult, StmtResult } from "@libsql/hrana-client";
 import { BatchCond, openHttp } from "@libsql/hrana-client";
 
 import type {
@@ -61,30 +61,33 @@ export function resolveLibsqlEndpoint(
 
   let authTokenParam: string | undefined;
   let jwtParam: string | undefined;
-  const tokenKeys: string[] = [];
+  let tlsParam: string | undefined;
+  const removedKeys: string[] = [];
   for (const [key, value] of parsed.searchParams.entries()) {
     const lower = key.toLowerCase();
     if (lower === "authtoken") {
       authTokenParam ||= value.trim() || undefined;
-      tokenKeys.push(key);
+      removedKeys.push(key);
     } else if (lower === "jwt") {
       jwtParam ||= value.trim() || undefined;
-      tokenKeys.push(key);
+      removedKeys.push(key);
+    } else if (scheme === "libsql" && lower === "tls") {
+      tlsParam ??= value;
+      removedKeys.push(key);
     }
   }
-  for (const key of tokenKeys) {
+  for (const key of removedKeys) {
     parsed.searchParams.delete(key);
   }
   const urlToken = authTokenParam ?? jwtParam;
 
-  if (scheme === "libsql") {
-    const tls = parsed.searchParams.get("tls");
-    if (tls === "0" || tls === "false") {
+  if (tlsParam !== undefined) {
+    const lowerTls = tlsParam.toLowerCase();
+    if (lowerTls === "0" || lowerTls === "false") {
       parsed.protocol = "http:";
-    } else if (tls !== null && tls !== "1" && tls !== "true") {
-      throw new Error(`unsupported libsql tls parameter '${tls}'`);
+    } else if (lowerTls !== "1" && lowerTls !== "true") {
+      throw new Error(`unsupported libsql tls parameter '${tlsParam}'`);
     }
-    parsed.searchParams.delete("tls");
   }
 
   // Hrana resolves "v2/pipeline" relative to baseUrl; non-root paths need a trailing slash to preserve prefixes.
@@ -184,11 +187,14 @@ export function openLibsql(
         const beginPromise = beginStep.run("BEGIN IMMEDIATE");
 
         let prevStep = beginStep;
-        const resultPromises: Promise<StmtResult | undefined>[] = [];
+        const resultPromises: Promise<StmtResult | RowsResult | undefined>[] =
+          [];
         for (const statement of statements) {
           const step = batch.step().condition(BatchCond.ok(prevStep));
           resultPromises.push(
-            step.run([statement.sql, [...(statement.params ?? [])]]),
+            statement.wantRows
+              ? step.query([statement.sql, [...(statement.params ?? [])]])
+              : step.run([statement.sql, [...(statement.params ?? [])]]),
           );
           prevStep = step;
         }
@@ -197,7 +203,12 @@ export function openLibsql(
         const commitPromise = commitStep.run("COMMIT");
         const rollbackPromise = batch
           .step()
-          .condition(BatchCond.not(BatchCond.ok(commitStep)))
+          .condition(
+            BatchCond.and(batch, [
+              BatchCond.ok(beginStep),
+              BatchCond.not(BatchCond.ok(commitStep)),
+            ]),
+          )
           .run("ROLLBACK")
           .catch(() => {});
 
@@ -214,9 +225,20 @@ export function openLibsql(
         await commitPromise;
         await rollbackPromise;
 
-        return settled.map((res) => ({
-          changes: res?.affectedRowCount ?? 0,
-        }));
+        return settled.map((res, i) => {
+          if (statements[i]?.wantRows && res && "rows" in res) {
+            const rows = res.rows.map((row) =>
+              rowToObject<Record<string, unknown>>(res.columnNames, row),
+            );
+
+            return { changes: rows.length, rows };
+          }
+
+          return {
+            changes:
+              res && "affectedRowCount" in res ? res.affectedRowCount : 0,
+          };
+        });
       });
     },
 

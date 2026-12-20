@@ -32,9 +32,8 @@ const DEFAULT_GC_CRON = "*/30 * * * *";
 const normalizeDomain = (raw: string): string =>
   raw
     .trim()
-    .replace(/^https?:\/\//, "")
-    .replace(/\/+$/, "")
-    .replace(/\/.*$/, "");
+    .replace(/^https?:\/\//i, "")
+    .replace(/[/?#].*$/, "");
 
 function readLocalEnvFiles(dir: string): Record<string, string | undefined> {
   const merged: Record<string, string | undefined> = {};

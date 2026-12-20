@@ -17,6 +17,7 @@ export interface HranaPipelineRequestBody {
             stmt: {
               sql: string;
               args?: { type: string; value?: string }[];
+              want_rows?: boolean;
             };
           }[];
         };
@@ -181,7 +182,11 @@ export function createMockHranaServer(
           stepResults.push(
             step.stmt.sql.trim().toUpperCase() === "ROLLBACK"
               ? null
-              : await execSql(step.stmt.sql, step.stmt.args),
+              : await execSql(
+                  step.stmt.sql,
+                  step.stmt.args,
+                  step.stmt.want_rows,
+                ),
           );
         }
         results.push({
