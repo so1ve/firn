@@ -14,7 +14,7 @@ import {
   tempDir,
 } from "./common.ts";
 
-const publicKeyRe = /^[^:\s]+:[A-Z0-9+/]+={0,2}$/i;
+const publicKeyRe = /^[^:\s#]+:[A-Z0-9+/]+={0,2}$/i;
 
 function hasWhitespaceOrControl(value: string): boolean {
   if (/\s/.test(value)) {
@@ -39,6 +39,9 @@ function assertHttpUrl(value: string, label: string): void {
   const parsed = new URL(value);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`${label} must use http:// or https://`);
+  }
+  if (parsed.hash) {
+    throw new Error(`${label} must not contain a URL fragment`);
   }
 }
 

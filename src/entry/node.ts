@@ -209,7 +209,13 @@ export async function startNodeServer(
       return new Promise((resolve, reject) => {
         server.close((error) => {
           void (activeGc ?? Promise.resolve()).then(() => {
-            db.close();
+            try {
+              db.close();
+            } catch (closeError) {
+              reject(error ?? closeError);
+
+              return;
+            }
             if (error) {
               reject(error);
             } else {

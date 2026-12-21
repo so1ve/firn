@@ -28,6 +28,28 @@ export const stripTrailingSlash = (url: string): string =>
 export const readBody = (response: Response): Promise<string> =>
   response.text().catch(() => "");
 
+export function parseRetryAfterMs(
+  header: string | null | undefined,
+  maxMs: number,
+): number | null {
+  const trimmed = header?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.ceil(seconds * 1000), maxMs);
+    }
+  }
+  const dateMs = Date.parse(trimmed) - Date.now();
+  if (Number.isFinite(dateMs) && dateMs > 0) {
+    return Math.min(dateMs, maxMs);
+  }
+
+  return null;
+}
+
 export function formatBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;

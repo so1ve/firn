@@ -12,32 +12,15 @@ export interface CloudflareWorkerEnv extends ServerRuntimeEnv {
   LIBSQL_AUTH_TOKEN?: string;
 }
 
-let cachedLibsql: {
-  url: string;
-  authToken: string | undefined;
-  db: ReturnType<typeof openLibsql>;
-} | null = null;
-
 function openWorkerDatabase(env: CloudflareWorkerEnv) {
   const libsqlUrl = env.LIBSQL_URL?.trim();
   if (libsqlUrl) {
-    const authToken = env.LIBSQL_AUTH_TOKEN?.trim() || undefined;
-    if (
-      cachedLibsql?.url !== libsqlUrl ||
-      cachedLibsql.authToken !== authToken
-    ) {
-      cachedLibsql = {
-        url: libsqlUrl,
-        authToken,
-        db: openLibsql(libsqlUrl, authToken),
-      };
-    }
+    const db = openLibsql(
+      libsqlUrl,
+      env.LIBSQL_AUTH_TOKEN?.trim() || undefined,
+    );
 
-    return {
-      db: cachedLibsql.db,
-      readDb: cachedLibsql.db,
-      defaultMaxGcSubrequests: 20,
-    };
+    return { db, readDb: db, defaultMaxGcSubrequests: 20 };
   }
   if (!env.DB) {
     throw new Error(
@@ -82,9 +65,13 @@ export default {
         const config = await loadConfig(env, { defaultMaxGcSubrequests });
         await runGc(db, config, false, {
           maintenanceIntervalSeconds: SCHEDULED_MAINTENANCE_INTERVAL_SECONDS,
-          onPathsEvicted: (keys) =>
-            invalidateNarInfoKeys(caches.default, config.publicBaseUrl, keys) ??
-            undefined,
+          onPathsEvicted: (keys, maxPurges) =>
+            invalidateNarInfoKeys(
+              caches.default,
+              config.publicBaseUrl,
+              keys,
+              maxPurges,
+            ) ?? undefined,
         });
       })(),
     );

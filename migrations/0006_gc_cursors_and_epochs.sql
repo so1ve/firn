@@ -1,7 +1,24 @@
+DROP INDEX IF EXISTS idx_blobs_unreferenced;
+
+CREATE INDEX IF NOT EXISTS idx_blobs_unreferenced
+    ON blobs(owner_id, (ghcr_version_id IS NULL), id DESC)
+    WHERE ref_count = 0 AND gc_blocked = 0;
+
+CREATE TABLE IF NOT EXISTS gc_package_cursors (
+    owner_id        TEXT NOT NULL,
+    ghcr_package    TEXT NOT NULL,
+    next_offset     INTEGER NOT NULL DEFAULT 0,
+    scan_started_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner_id, ghcr_package)
+);
+
 DROP INDEX IF EXISTS idx_store_paths_scope_accessed;
 
 CREATE INDEX IF NOT EXISTS idx_store_paths_scope_accessed
     ON store_paths(scope, last_accessed_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_store_paths_scope_id
+    ON store_paths(scope, id);
 
 ALTER TABLE cache_stats ADD COLUMN commit_epoch INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE cache_stats ADD COLUMN blobs_epoch INTEGER NOT NULL DEFAULT 0;

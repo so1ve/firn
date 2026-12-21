@@ -1,4 +1,4 @@
-import { readBody, stripTrailingSlash } from "./format.ts";
+import { parseRetryAfterMs, readBody, stripTrailingSlash } from "./format.ts";
 import { encodeHex } from "./nix-format.ts";
 
 const OCI_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json";
@@ -31,8 +31,26 @@ const RETRY_UNIT_MS: Record<string, number> = {
 export type TokenProvider = string | (() => Promise<string>);
 
 const isRedirect = (status: number): boolean => status >= 300 && status < 400;
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 const resolveToken = (token: TokenProvider): Promise<string> | string =>
   typeof token === "function" ? token() : token;
 
@@ -68,18 +86,12 @@ function parseRetryDelayMs(
   body: string,
   attempt: number,
 ): number {
-  const header = response.headers.get("retry-after")?.trim();
-  if (header) {
-    const seconds = /^\d+(?:\.\d+)?$/.test(header)
-      ? Number(header)
-      : Number.NaN;
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.ceil(seconds * 1000), MAX_RETRY_DELAY_MS);
-    }
-    const dateMs = Date.parse(header) - Date.now();
-    if (Number.isFinite(dateMs) && dateMs > 0) {
-      return Math.min(dateMs, MAX_RETRY_DELAY_MS);
-    }
+  const retryAfterMs = parseRetryAfterMs(
+    response.headers.get("retry-after"),
+    MAX_RETRY_DELAY_MS,
+  );
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
   }
 
   const ghcrMatch = /retry-after:\s*(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m)/i.exec(
@@ -126,15 +138,19 @@ export class OciClient {
   async #fetchWithRetry(
     url: string,
     init?: RequestInit | (() => Promise<RequestInit> | RequestInit),
+    signal?: AbortSignal,
   ): Promise<Response> {
     for (let attempt = 0; ; attempt += 1) {
-      const requestInit = typeof init === "function" ? await init() : init;
+      const baseInit = typeof init === "function" ? await init() : init;
+      const requestInit =
+        signal && !baseInit?.signal ? { ...baseInit, signal } : baseInit;
       const response = await fetch(url, requestInit);
       if (!RETRYABLE_STATUSES.has(response.status) || attempt >= MAX_RETRIES) {
         return response;
       }
       await sleep(
         parseRetryDelayMs(response, await readBody(response), attempt),
+        requestInit?.signal ?? undefined,
       );
     }
   }
@@ -258,16 +274,25 @@ export class OciClient {
     repository: string,
     token: TokenProvider,
     digest: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
+    const url = `${this.#registryUrl}/v2/${repository}/blobs/${digest}`;
     const response = await this.#fetchWithRetry(
-      `${this.#registryUrl}/v2/${repository}/blobs/${digest}`,
+      url,
       async () => ({
         method: "HEAD",
         headers: { Authorization: `Bearer ${await resolveToken(token)}` },
         redirect: "manual",
       }),
+      signal,
     );
     await response.body?.cancel();
+    if (response.status === 401 || response.status === 403) {
+      throw new OciHttpError(
+        response.status,
+        `OCI blob check at ${url} failed (${response.status})`,
+      );
+    }
 
     return response.ok || isRedirect(response.status);
   }
@@ -275,15 +300,20 @@ export class OciClient {
   async #startUploadSession(
     repository: string,
     pushToken: TokenProvider,
+    signal?: AbortSignal,
   ): Promise<{ uploadUrl: string; minChunkSize: number }> {
     const startUrl = `${this.#registryUrl}/v2/${repository}/blobs/uploads/`;
-    const start = await this.#fetchWithRetry(startUrl, async () => ({
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${await resolveToken(pushToken)}`,
-        "Content-Length": "0",
-      },
-    }));
+    const start = await this.#fetchWithRetry(
+      startUrl,
+      async () => ({
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${await resolveToken(pushToken)}`,
+          "Content-Length": "0",
+        },
+      }),
+      signal,
+    );
     if (start.status !== 202 && !start.ok) {
       throw new Error(
         `failed to initiate blob upload to ${startUrl} (${start.status}): ${await readBody(start)}`,
@@ -311,6 +341,7 @@ export class OciClient {
     pushToken: TokenProvider,
     chunk: Uint8Array,
     offset: number,
+    signal?: AbortSignal,
   ): Promise<string> {
     const end = offset + chunk.byteLength - 1;
     for (let attempt = 0; ; attempt += 1) {
@@ -324,6 +355,7 @@ export class OciClient {
           "Content-Range": `${offset}-${end}`,
         },
         body: chunk as BodyInit,
+        signal,
       });
 
       if (response.status === 202 || response.ok) {
@@ -348,6 +380,7 @@ export class OciClient {
         const status = await fetch(uploadUrl, {
           method: "GET",
           headers: { Authorization: `Bearer ${token}` },
+          signal,
         });
         const range = status.headers.get("range") ?? "";
         const nextLocation = status.headers.get("location");
@@ -363,7 +396,7 @@ export class OciClient {
       }
 
       if (RETRYABLE_STATUSES.has(response.status) && attempt < MAX_RETRIES) {
-        await sleep(parseRetryDelayMs(response, body, attempt));
+        await sleep(parseRetryDelayMs(response, body, attempt), signal);
 
         continue;
       }
@@ -379,6 +412,7 @@ export class OciClient {
     pushToken: TokenProvider,
     repository: string,
     digest: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     const finalUrl = new URL(uploadUrl);
     finalUrl.searchParams.set("digest", digest);
@@ -392,6 +426,7 @@ export class OciClient {
           "Content-Length": "0",
         },
       }),
+      signal,
     );
     if (response.status === 201 || response.ok) {
       await response.body?.cancel();
@@ -424,8 +459,9 @@ export class OciClient {
     pushToken: TokenProvider,
     digest: string,
     payload: Uint8Array,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (await this.#blobExists(repository, pushToken, digest)) {
+    if (await this.#blobExists(repository, pushToken, digest, signal)) {
       return;
     }
 
@@ -433,6 +469,7 @@ export class OciClient {
       const { uploadUrl } = await this.#startUploadSession(
         repository,
         pushToken,
+        signal,
       );
       const finalUrl = new URL(uploadUrl);
       finalUrl.searchParams.set("digest", digest);
@@ -447,6 +484,7 @@ export class OciClient {
             "Content-Length": String(payload.byteLength),
           },
           body: payload as BodyInit,
+          signal,
         });
       } catch (error) {
         await this.#cancelUploadSession(uploadUrl, pushToken);
@@ -462,7 +500,7 @@ export class OciClient {
       const body = await readBody(put);
       await this.#cancelUploadSession(uploadUrl, pushToken);
       if (RETRYABLE_STATUSES.has(put.status) && attempt < MAX_RETRIES) {
-        await sleep(parseRetryDelayMs(put, body, attempt));
+        await sleep(parseRetryDelayMs(put, body, attempt), signal);
 
         continue;
       }
@@ -499,6 +537,7 @@ export class OciClient {
     pushToken: TokenProvider,
     lowerHex: string,
     fileSize: number,
+    signal?: AbortSignal,
   ): Promise<string> {
     const blobDigest = `sha256:${lowerHex}`;
     const manifestBytes = encoder.encode(
@@ -521,14 +560,18 @@ export class OciClient {
     );
 
     const manifestUrl = `${this.#registryUrl}/v2/${repository}/manifests/nar-${lowerHex.slice(0, 32)}`;
-    const response = await this.#fetchWithRetry(manifestUrl, async () => ({
-      method: "PUT",
-      headers: {
-        "Authorization": `Bearer ${await resolveToken(pushToken)}`,
-        "Content-Type": OCI_MANIFEST_MEDIA_TYPE,
-      },
-      body: manifestBytes,
-    }));
+    const response = await this.#fetchWithRetry(
+      manifestUrl,
+      async () => ({
+        method: "PUT",
+        headers: {
+          "Authorization": `Bearer ${await resolveToken(pushToken)}`,
+          "Content-Type": OCI_MANIFEST_MEDIA_TYPE,
+        },
+        body: manifestBytes,
+      }),
+      signal,
+    );
     if (!response.ok) {
       throw new Error(
         `failed to push manifest to ${manifestUrl} (${response.status}): ${await readBody(response)}`,
@@ -555,6 +598,7 @@ export class OciClient {
       offset: number;
     },
     flushAll: boolean,
+    signal?: AbortSignal,
   ): Promise<void> {
     while (
       flushAll
@@ -562,7 +606,11 @@ export class OciClient {
         : state.pendingBytes >= state.effectiveChunkSize
     ) {
       if (state.sessionUrl === null) {
-        const started = await this.#startUploadSession(repository, pushToken);
+        const started = await this.#startUploadSession(
+          repository,
+          pushToken,
+          signal,
+        );
         state.sessionUrl = started.uploadUrl;
         if (started.minChunkSize > state.effectiveChunkSize) {
           state.effectiveChunkSize = Math.min(
@@ -584,6 +632,7 @@ export class OciClient {
           pushToken,
           chunk,
           state.offset,
+          signal,
         );
         state.offset += chunk.byteLength;
       } catch (error) {
@@ -612,6 +661,7 @@ export class OciClient {
     chunks: AsyncIterable<Uint8Array>,
     getDigestHex: () => string,
     chunkSize: number = DEFAULT_UPLOAD_CHUNK_SIZE,
+    signal?: AbortSignal,
   ): Promise<{ manifestDigest: string; fileSize: number }> {
     const state = {
       pending: [] as Uint8Array[],
@@ -628,7 +678,13 @@ export class OciClient {
         }
         state.pending.push(piece);
         state.pendingBytes += piece.byteLength;
-        await this.#flushPendingChunks(repository, pushToken, state, false);
+        await this.#flushPendingChunks(
+          repository,
+          pushToken,
+          state,
+          false,
+          signal,
+        );
       }
 
       const lowerHex = getDigestHex().toLowerCase();
@@ -640,14 +696,21 @@ export class OciClient {
       if (state.sessionUrl === null) {
         const payload = takeBytes(state.pending, state.pendingBytes);
         state.pendingBytes = 0;
-        await this.#putBlob(repository, pushToken, blobDigest, payload);
+        await this.#putBlob(repository, pushToken, blobDigest, payload, signal);
       } else {
-        await this.#flushPendingChunks(repository, pushToken, state, true);
+        await this.#flushPendingChunks(
+          repository,
+          pushToken,
+          state,
+          true,
+          signal,
+        );
         await this.#completeUploadSession(
           state.sessionUrl,
           pushToken,
           repository,
           blobDigest,
+          signal,
         );
         state.sessionUrl = null;
       }
@@ -657,6 +720,7 @@ export class OciClient {
         pushToken,
         lowerHex,
         fileSize,
+        signal,
       );
 
       return { manifestDigest, fileSize };

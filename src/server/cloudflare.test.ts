@@ -854,7 +854,10 @@ describe("firn worker", () => {
       },
     ]);
 
-    await expect(evictStaleMainPaths(db, 300, false)).resolves.toBe(1);
+    await expect(evictStaleMainPaths(db, 300, false)).resolves.toEqual({
+      removed: 1,
+      aborted: false,
+    });
     await expect(getNarInfo(db, MAIN_SCOPE, depHash)).resolves.not.toBeNull();
     await expect(getNarInfo(db, MAIN_SCOPE, liveHash)).resolves.not.toBeNull();
     await expect(getNarInfo(db, MAIN_SCOPE, orphanHash)).resolves.toBeNull();
@@ -2858,6 +2861,37 @@ describe("firn worker", () => {
 
     expect(jwksCalls).toBe(2);
 
+    // Repeated unknown-kid requests within cooldown must not trigger outbound JWKS refreshes
+    const badKidJwt = await (async () => {
+      const hdr = btoa(
+        JSON.stringify({ alg: "RS256", typ: "JWT", kid: "missing-kid" }),
+      )
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/, "");
+      const body = btoa(
+        JSON.stringify({
+          iss: jwksIssuer,
+          aud: "https://cache.so1ve.dev",
+          exp: now + 300,
+          repository_owner_id: "58381667",
+          repository: "so1ve/latchshot",
+          ref: "refs/heads/main",
+          event_name: "push",
+        }),
+      )
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replace(/=+$/, "");
+
+      return `${hdr}.${body}.sig`;
+    })();
+
+    await expect(
+      verifyOidcToken(jwksIssuer, "https://cache.so1ve.dev", badKidJwt),
+    ).rejects.toThrow(/missing-kid/);
+    expect(jwksCalls).toBe(2);
+
     const failIssuer = `https://oidc-fail-${testOriginId}.mock`;
     const failJwt = await signJwt(rsa.privateKey, {
       iss: failIssuer,
@@ -2993,6 +3027,7 @@ describe("firn worker", () => {
         headers: {
           "Content-Type": "text/x-nix-narinfo",
           "Cache-Control": "public, max-age=3600",
+          "Age": "1200",
           "x-firn-access": `${idStr}:${staleNow - 600}:${expStr}`,
         },
       }),
@@ -3011,6 +3046,7 @@ describe("firn worker", () => {
     );
 
     expect(refreshedTs).toBeGreaterThanOrEqual(staleNow);
+    expect(Number(refreshedCopy?.headers.get("Age") ?? "0")).toBeLessThan(60);
 
     // 6. Canonical PUBLIC_BASE_URL cache invalidation across alt host, and zero deletes on new insert
     const deletedKeys: string[] = [];

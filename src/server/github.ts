@@ -1,6 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 
-import { readBody, stripTrailingSlash } from "../shared/format.ts";
+import {
+  parseRetryAfterMs,
+  readBody,
+  stripTrailingSlash,
+} from "../shared/format.ts";
 import {
   base64ToBytes,
   bytesToBase64,
@@ -23,6 +27,7 @@ const decoder = new TextDecoder();
 const appSigningKeys = new WeakMap<LoadedGitHubApp, Promise<CryptoKey>>();
 
 const JWKS_CACHE_TTL_MS = 5 * 60_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 const JWKS_CACHE_MAX_SIZE = 64;
 const TOKEN_EXPIRY_SAFETY_MS = 60_000;
 const INSTALLATION_TOKEN_FALLBACK_TTL_MS = 5 * 60_000;
@@ -34,36 +39,76 @@ const BASE_GHCR_RETRY_DELAY_MS = 250;
 const MAX_GHCR_RETRY_DELAY_MS = 5000;
 const RETRYABLE_GHCR_STATUSES = new Set([429, 500, 502, 503, 504]);
 
-interface CachedJwks {
+interface ExpiringEntry {
   expiresAtMs: number;
+}
+
+interface CachedJwks extends ExpiringEntry {
   rawKeys: Map<string, JsonWebKey>;
   importedKeys: Map<string, Promise<CryptoKey>>;
 }
 
-interface CachedToken {
+interface CachedToken extends ExpiringEntry {
   token: string;
-  expiresAtMs: number;
 }
 
-const jwksCache = new Map<string, CachedJwks>();
-const jwksInFlight = new Map<string, Promise<CachedJwks>>();
-const installationTokenCache = new Map<string, CachedToken>();
-const installationTokenInFlight = new Map<string, Promise<CachedToken>>();
-const pullTokenCache = new Map<string, CachedToken>();
-const pullTokenInFlight = new Map<string, Promise<CachedToken>>();
+function createExpiringCache<V extends ExpiringEntry>(maxSize: number) {
+  const entries = new Map<string, V>();
+  const inFlight = new Map<string, Promise<V>>();
 
-function setBoundedCache<V>(
-  cache: Map<string, V>,
-  key: string,
-  value: V,
-  maxSize: number,
-): void {
-  cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > maxSize) {
-    cache.delete(cache.keys().next().value!);
-  }
+  return {
+    get: (key: string): V | undefined => entries.get(key),
+    has: (key: string): boolean => entries.has(key),
+    getOrLoad(
+      key: string,
+      forceRefresh: boolean,
+      loader: () => Promise<V>,
+    ): Promise<V> {
+      if (!forceRefresh) {
+        const cached = entries.get(key);
+        if (cached && cached.expiresAtMs > Date.now()) {
+          return Promise.resolve(cached);
+        }
+      }
+      const existing = inFlight.get(key);
+      if (existing) {
+        return existing;
+      }
+
+      const pending = loader()
+        .then((entry) => {
+          if (entry.expiresAtMs > Date.now()) {
+            entries.delete(key);
+            entries.set(key, entry);
+            while (entries.size > maxSize) {
+              entries.delete(entries.keys().next().value!);
+            }
+          } else {
+            entries.delete(key);
+          }
+
+          return entry;
+        })
+        .finally(() => {
+          if (inFlight.get(key) === pending) {
+            inFlight.delete(key);
+          }
+        });
+      inFlight.set(key, pending);
+
+      return pending;
+    },
+  };
 }
+
+const jwksCache = createExpiringCache<CachedJwks>(JWKS_CACHE_MAX_SIZE);
+const jwksLastForcedRefreshMs = new Map<string, number>();
+const installationTokenCache = createExpiringCache<CachedToken>(
+  INSTALLATION_TOKEN_CACHE_MAX_SIZE,
+);
+const pullTokenCache = createExpiringCache<CachedToken>(
+  PULL_TOKEN_CACHE_MAX_SIZE,
+);
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -238,22 +283,11 @@ export async function verifyWebhookSignature(
   return timingSafeEqualString(encodeHex(mac), providedHex);
 }
 
-async function fetchJwks(
+const fetchJwks = (
   jwksUrl: string,
   forceRefresh: boolean,
-): Promise<CachedJwks> {
-  if (!forceRefresh) {
-    const cached = jwksCache.get(jwksUrl);
-    if (cached && cached.expiresAtMs > Date.now()) {
-      return cached;
-    }
-    const existing = jwksInFlight.get(jwksUrl);
-    if (existing) {
-      return existing;
-    }
-  }
-
-  const pending = (async () => {
+): Promise<CachedJwks> =>
+  jwksCache.getOrLoad(jwksUrl, forceRefresh, async () => {
     const jwksRes = await fetch(jwksUrl);
     if (!jwksRes.ok) {
       await jwksRes.body?.cancel();
@@ -271,24 +305,13 @@ async function fetchJwks(
         rawKeys.set(key.kid, key);
       }
     }
-    const entry: CachedJwks = {
+
+    return {
       expiresAtMs: Date.now() + JWKS_CACHE_TTL_MS,
       rawKeys,
       importedKeys: new Map(),
     };
-    setBoundedCache(jwksCache, jwksUrl, entry, JWKS_CACHE_MAX_SIZE);
-
-    return entry;
-  })().finally(() => {
-    if (jwksInFlight.get(jwksUrl) === pending) {
-      jwksInFlight.delete(jwksUrl);
-    }
   });
-
-  jwksInFlight.set(jwksUrl, pending);
-
-  return pending;
-}
 
 async function getOidcVerifyKey(
   jwksUrl: string,
@@ -296,7 +319,19 @@ async function getOidcVerifyKey(
 ): Promise<CryptoKey> {
   const fromCache = jwksCache.get(jwksUrl)?.expiresAtMs ?? 0;
   let entry = await fetchJwks(jwksUrl, false);
-  if (!entry.rawKeys.has(kid) && fromCache > Date.now()) {
+  const nowMs = Date.now();
+  const lastForced = jwksLastForcedRefreshMs.get(jwksUrl) ?? 0;
+  if (
+    !entry.rawKeys.has(kid) &&
+    fromCache > nowMs &&
+    nowMs - lastForced >= JWKS_FORCE_REFRESH_COOLDOWN_MS
+  ) {
+    jwksLastForcedRefreshMs.set(jwksUrl, nowMs);
+    if (jwksLastForcedRefreshMs.size > JWKS_CACHE_MAX_SIZE) {
+      jwksLastForcedRefreshMs.delete(
+        jwksLastForcedRefreshMs.keys().next().value!,
+      );
+    }
     entry = await fetchJwks(jwksUrl, true);
   }
   const jwk = entry.rawKeys.get(kid);
@@ -489,72 +524,53 @@ export async function mintInstallationToken(
   options: MintInstallationTokenOptions = {},
 ): Promise<string> {
   const key = installationTokenKey(app, apiUrl, installationId);
-  if (!options.refresh) {
-    const cached = installationTokenCache.get(key);
-    if (cached && cached.expiresAtMs > Date.now()) {
-      return cached.token;
-    }
-    const existing = installationTokenInFlight.get(key);
-    if (existing) {
-      return (await existing).token;
-    }
-  }
-
-  const pending = (async (): Promise<CachedToken> => {
-    const now = unixNow();
-    const signingInput = [
-      { alg: "RS256", typ: "JWT" },
-      { iat: now - 60, exp: now + 540, iss: String(app.appId) },
-    ]
-      .map((part) => base64UrlEncode(encoder.encode(JSON.stringify(part))))
-      .join(".");
-    const sig = new Uint8Array(
-      await crypto.subtle.sign(
-        "RSASSA-PKCS1-v1_5",
-        await getAppSigningKey(app),
-        encoder.encode(signingInput),
-      ),
-    );
-
-    const url = `${stripTrailingSlash(apiUrl)}/app/installations/${installationId}/access_tokens`;
-    options.onRequest?.();
-    const response = await githubApiRequest(
-      "POST",
-      url,
-      `${signingInput}.${base64UrlEncode(sig)}`,
-    );
-    if (!response.ok) {
-      throw new Error(
-        `GitHub installation token request for installation ${installationId} failed (${response.status}): ${await readBody(response)}`,
+  const entry = await installationTokenCache.getOrLoad(
+    key,
+    Boolean(options.refresh),
+    async () => {
+      const now = unixNow();
+      const signingInput = [
+        { alg: "RS256", typ: "JWT" },
+        { iat: now - 60, exp: now + 540, iss: String(app.appId) },
+      ]
+        .map((part) => base64UrlEncode(encoder.encode(JSON.stringify(part))))
+        .join(".");
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          "RSASSA-PKCS1-v1_5",
+          await getAppSigningKey(app),
+          encoder.encode(signingInput),
+        ),
       );
-    }
 
-    const data = await response.json<{ token: string; expires_at?: string }>();
-    const nowMs = Date.now();
-    const parsedExpiryMs = Date.parse(data.expires_at ?? "");
-    const expiresAtMs = Number.isFinite(parsedExpiryMs)
-      ? parsedExpiryMs - TOKEN_EXPIRY_SAFETY_MS
-      : nowMs + INSTALLATION_TOKEN_FALLBACK_TTL_MS;
-    const entry: CachedToken = { token: data.token, expiresAtMs };
-    if (expiresAtMs > nowMs) {
-      setBoundedCache(
-        installationTokenCache,
-        key,
-        entry,
-        INSTALLATION_TOKEN_CACHE_MAX_SIZE,
+      const url = `${stripTrailingSlash(apiUrl)}/app/installations/${installationId}/access_tokens`;
+      options.onRequest?.();
+      const response = await githubApiRequest(
+        "POST",
+        url,
+        `${signingInput}.${base64UrlEncode(sig)}`,
       );
-    }
+      if (!response.ok) {
+        throw new Error(
+          `GitHub installation token request for installation ${installationId} failed (${response.status}): ${await readBody(response)}`,
+        );
+      }
 
-    return entry;
-  })().finally(() => {
-    if (installationTokenInFlight.get(key) === pending) {
-      installationTokenInFlight.delete(key);
-    }
-  });
+      const data = await response.json<{
+        token: string;
+        expires_at?: string;
+      }>();
+      const nowMs = Date.now();
+      const parsedExpiryMs = Date.parse(data.expires_at ?? "");
+      const expiresAtMs = Number.isFinite(parsedExpiryMs)
+        ? parsedExpiryMs - TOKEN_EXPIRY_SAFETY_MS
+        : nowMs + INSTALLATION_TOKEN_FALLBACK_TTL_MS;
 
-  installationTokenInFlight.set(key, pending);
+      return { token: data.token, expiresAtMs };
+    },
+  );
 
-  return (await pending).token;
+  return entry.token;
 }
 
 export async function exchangeInstallationGhcrToken(
@@ -596,38 +612,16 @@ async function fetchCachedPullToken(
   forceRefresh: boolean,
   fetcher: () => Promise<string>,
 ): Promise<string> {
-  if (!forceRefresh) {
-    const cached = pullTokenCache.get(key);
-    if (cached && cached.expiresAtMs > Date.now()) {
-      return cached.token;
-    }
-    const existing = pullTokenInFlight.get(key);
-    if (existing) {
-      return (await existing).token;
-    }
-  }
-
-  const pending = (async (): Promise<CachedToken> => {
+  const entry = await pullTokenCache.getOrLoad(key, forceRefresh, async () => {
     const token = await fetcher();
-    const nowMs = Date.now();
-    const expiresAtMs = computePullTokenExpiryMs(token, nowMs);
-    const entry: CachedToken = { token, expiresAtMs };
-    if (expiresAtMs > nowMs) {
-      setBoundedCache(pullTokenCache, key, entry, PULL_TOKEN_CACHE_MAX_SIZE);
-    } else {
-      pullTokenCache.delete(key);
-    }
 
-    return entry;
-  })().finally(() => {
-    if (pullTokenInFlight.get(key) === pending) {
-      pullTokenInFlight.delete(key);
-    }
+    return {
+      token,
+      expiresAtMs: computePullTokenExpiryMs(token, Date.now()),
+    };
   });
 
-  pullTokenInFlight.set(key, pending);
-
-  return (await pending).token;
+  return entry.token;
 }
 
 export async function acquirePullToken(
@@ -699,16 +693,12 @@ function classifyDeleteError(
 }
 
 function parseGhcrRetryDelayMs(response: Response, attempt: number): number {
-  const retryAfter = response.headers.get("retry-after")?.trim();
-  if (retryAfter) {
-    const seconds = Number(retryAfter);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.ceil(seconds * 1000), MAX_GHCR_RETRY_DELAY_MS);
-    }
-    const dateMs = Date.parse(retryAfter) - Date.now();
-    if (Number.isFinite(dateMs) && dateMs > 0) {
-      return Math.min(dateMs, MAX_GHCR_RETRY_DELAY_MS);
-    }
+  const retryAfterMs = parseRetryAfterMs(
+    response.headers.get("retry-after"),
+    MAX_GHCR_RETRY_DELAY_MS,
+  );
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
   }
 
   const reset = response.headers.get("x-ratelimit-reset")?.trim();

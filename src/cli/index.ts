@@ -96,6 +96,7 @@ async function drainGc(
 
     const madeProgress =
       step.blobs_deleted > 0 ||
+      step.blobs_blocked > 0 ||
       step.pr_paths_removed > 0 ||
       step.main_paths_removed > 0 ||
       Boolean(step.scan_progressed);
@@ -141,10 +142,14 @@ const adminMiddleware = middleware({
     return {
       adminRequest: async <T>(method: string, apiPath: string): Promise<T> => {
         const url = `${baseUrl}${apiPath}`;
-        const response = await fetchWithRetry(url, {
+        const init: RequestInit = {
           method,
           headers: { Authorization: `Bearer ${token}` },
-        });
+        };
+        const response =
+          method === "GET"
+            ? await fetchWithRetry(url, init)
+            : await fetch(url, init);
         if (!response.ok) {
           throw new ClercError(
             `Admin request ${method} ${apiPath} failed (${response.status})`,

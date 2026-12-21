@@ -29,19 +29,8 @@ import { log } from "../log.ts";
 
 const CACHE_INFO_MAX_AGE = 3600;
 const PR_NARINFO_MAX_AGE = 300;
+const MAX_EDGE_CACHE_PURGES = 32;
 const accessMetaHeader = "x-firn-access";
-
-const ociClientsByRegistry = new Map<string, OciClient>();
-
-function getOciClient(registryUrl: string): OciClient {
-  let client = ociClientsByRegistry.get(registryUrl);
-  if (!client) {
-    client = new OciClient(registryUrl);
-    ociClientsByRegistry.set(registryUrl, client);
-  }
-
-  return client;
-}
 
 const textResponse = (body: string, contentType: string, maxAge: number) =>
   new Response(body, {
@@ -52,26 +41,40 @@ const textResponse = (body: string, contentType: string, maxAge: number) =>
     },
   });
 
+function narInfoPathname(scope: string, storeHash: string): string | null {
+  if (scope === MAIN_SCOPE) {
+    return `/${storeHash}.narinfo`;
+  }
+  const pr = parsePrScope(scope);
+  if (!pr) {
+    return null;
+  }
+
+  return `/pr/${pr.owner}/${pr.repo}/${pr.number}/${storeHash}.narinfo`;
+}
+
 export function narInfoCacheKey(
   baseUrl: string,
   scope: string,
   storeHash: string,
 ): Request {
-  const origin = new URL(baseUrl).origin;
-  const pr = scope === MAIN_SCOPE ? null : parsePrScope(scope);
-  const pathname = pr
-    ? `/pr/${pr.owner}/${pr.repo}/${pr.number}/${storeHash}.narinfo`
-    : `/${storeHash}.narinfo`;
+  const pathname = narInfoPathname(scope, storeHash);
+  if (!pathname) {
+    throw new Error(`invalid narinfo cache scope '${scope}'`);
+  }
 
-  return new Request(`${origin}${pathname}`, { method: "GET" });
+  return new Request(`${new URL(baseUrl).origin}${pathname}`, {
+    method: "GET",
+  });
 }
 
 export function invalidateNarInfoKeys(
   edgeCache: EdgeCache | undefined,
   baseUrl: string,
   entries: readonly { scope: string; storeHash: string }[],
+  maxPurges: number = MAX_EDGE_CACHE_PURGES,
 ): Promise<void> | null {
-  if (!edgeCache?.delete || entries.length === 0) {
+  if (!edgeCache?.delete || entries.length === 0 || maxPurges <= 0) {
     return null;
   }
   const deleteEntry = edgeCache.delete.bind(edgeCache);
@@ -79,7 +82,11 @@ export function invalidateNarInfoKeys(
   const seen = new Set<string>();
   const tasks: Promise<void>[] = [];
   for (const { scope, storeHash } of entries) {
-    if (scope !== MAIN_SCOPE && parsePrScope(scope) === null) {
+    if (tasks.length >= maxPurges) {
+      break;
+    }
+    const pathname = narInfoPathname(scope, storeHash);
+    if (!pathname) {
       continue;
     }
     const dedupeKey = `${scope}\0${storeHash}`;
@@ -88,7 +95,7 @@ export function invalidateNarInfoKeys(
     }
     seen.add(dedupeKey);
     tasks.push(
-      deleteEntry(narInfoCacheKey(origin, scope, storeHash)).then(
+      deleteEntry(new Request(`${origin}${pathname}`, { method: "GET" })).then(
         () => {},
         (error: unknown) => {
           log.warn("failed to invalidate narinfo edge cache", {
@@ -152,6 +159,9 @@ function withAccessMeta(
     `${storePathId}:${lastAccessedAt}:${expiresAt}`,
   );
   if (maxAge !== undefined) {
+    headers.delete("Age");
+    headers.delete("Date");
+    headers.delete("CF-Cache-Status");
     headers.set("Cache-Control", `public, max-age=${maxAge}`);
   }
 
@@ -191,19 +201,16 @@ const touchAccess = (
     storePathId,
     now,
     touchThrottleSeconds,
-  ).then(
-    () => true,
-    (error: unknown) => {
-      if (!isDatabaseOverloadedError(error)) {
-        log.warn("failed to update last_accessed_at", {
-          id: storePathId,
-          error: errorMessage(error),
-        });
-      }
+  ).catch((error: unknown) => {
+    if (!isDatabaseOverloadedError(error)) {
+      log.warn("failed to update last_accessed_at", {
+        id: storePathId,
+        error: errorMessage(error),
+      });
+    }
 
-      return false;
-    },
-  );
+    return false;
+  });
 
 function scheduleAccessTouch(
   c: Context<AppBindings>,
@@ -264,6 +271,8 @@ async function serveNarInfo(
             touchAccess(c, meta.storePathId, now, touchThrottleSeconds).then(
               (touched) => {
                 if (!touched || !refreshed) {
+                  void refreshed?.body?.cancel();
+
                   return;
                 }
 
@@ -369,7 +378,7 @@ async function serveNar(
   }
 
   const config = c.get("config");
-  const oci = getOciClient(config.registryUrl);
+  const oci = new OciClient(config.registryUrl);
   const repo = ghcrRepository(blob.ownerId, blob.ghcrPackage);
   const owner = config.ownersByName.get(blob.ownerId);
   let pullToken = await acquirePullToken(config, owner, oci, repo);

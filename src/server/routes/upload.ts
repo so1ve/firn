@@ -275,6 +275,7 @@ async function verifyAndSign(
   oci: OciClient,
   repository: string,
   pullToken: string,
+  refreshPullToken: () => Promise<string>,
   config: LoadedConfig,
   auth: AuthenticatedUpload,
   entry: ParsedCommitEntry,
@@ -284,44 +285,42 @@ async function verifyAndSign(
   const verifyKey = `${entry.manifestDigest}\0${entry.blobDigest}\0${entry.fileSize}`;
   let pendingVerify = manifestChecks.get(verifyKey);
   if (!pendingVerify) {
-    pendingVerify = oci
-      .verifyManifestAndBlob(
-        repository,
-        entry.manifestDigest,
-        entry.blobDigest,
-        entry.fileSize,
-        pullToken,
-      )
-      .catch(async (error: unknown) => {
+    pendingVerify = (async () => {
+      try {
+        await oci.verifyManifestAndBlob(
+          repository,
+          entry.manifestDigest,
+          entry.blobDigest,
+          entry.fileSize,
+          pullToken,
+        );
+      } catch (error) {
         if (
-          error instanceof OciHttpError &&
-          (error.status === 401 || error.status === 403)
+          !(error instanceof OciHttpError) ||
+          (error.status !== 401 && error.status !== 403)
         ) {
-          const freshToken = await acquirePullToken(
-            config,
-            auth.owner,
-            oci,
-            repository,
-            { forceRefresh: true },
+          throw new HttpError(
+            400,
+            `GHCR verification failed: ${errorMessage(error)}`,
           );
-
-          return oci.verifyManifestAndBlob(
+        }
+        const freshToken = await refreshPullToken();
+        try {
+          await oci.verifyManifestAndBlob(
             repository,
             entry.manifestDigest,
             entry.blobDigest,
             entry.fileSize,
             freshToken,
           );
+        } catch (retryError) {
+          throw new HttpError(
+            400,
+            `GHCR verification failed: ${errorMessage(retryError)}`,
+          );
         }
-
-        throw error;
-      })
-      .catch((error: unknown) => {
-        throw new HttpError(
-          400,
-          `GHCR verification failed: ${errorMessage(error)}`,
-        );
-      });
+      }
+    })();
     manifestChecks.set(verifyKey, pendingVerify);
   }
   await pendingVerify;
@@ -440,6 +439,14 @@ export async function handleUploadCommit(
     entries.length > 0
       ? await acquirePullToken(config, auth.owner, oci, repo)
       : "";
+  let refreshedPullToken: Promise<string> | null = null;
+  function refreshPullToken(): Promise<string> {
+    refreshedPullToken ??= acquirePullToken(config, auth.owner, oci, repo, {
+      forceRefresh: true,
+    });
+
+    return refreshedPullToken;
+  }
   const manifestChecks = new Map<string, Promise<void>>();
 
   const records = await Promise.all(
@@ -448,6 +455,7 @@ export async function handleUploadCommit(
         oci,
         repo,
         pullToken,
+        refreshPullToken,
         config,
         auth,
         entry,

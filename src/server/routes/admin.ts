@@ -120,9 +120,13 @@ export async function handleAdminGc(
     await runGc(c.get("db"), config, dryRun, {
       ...(edgeCache?.delete
         ? {
-            onPathsEvicted: (keys) =>
-              invalidateNarInfoKeys(edgeCache, config.publicBaseUrl, keys) ??
-              undefined,
+            onPathsEvicted: (keys, maxPurges) =>
+              invalidateNarInfoKeys(
+                edgeCache,
+                config.publicBaseUrl,
+                keys,
+                maxPurges,
+              ) ?? undefined,
           }
         : {}),
     }),

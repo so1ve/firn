@@ -107,10 +107,6 @@ export interface BlobRecord {
   ghcrVersionId: number | null;
 }
 
-export interface UnreferencedBlobRecord extends BlobRecord {
-  createdAt: number;
-}
-
 export interface StoredNarInfo {
   id: number;
   storePath: string;
@@ -402,12 +398,21 @@ export async function touchAccessedThrottled(
   id: number,
   now: number,
   touchThrottleSeconds: number = TOUCH_THROTTLE_SECONDS,
-): Promise<void> {
-  await db.run(
+): Promise<boolean> {
+  const res = await db.run(
     `UPDATE store_paths SET last_accessed_at = ?1
      WHERE id = ?2 AND last_accessed_at < ?3`,
     [now, id, now - touchThrottleSeconds],
   );
+  if (res.changes > 0) {
+    return true;
+  }
+  const stillExists = await db.first<{ found: number }>(
+    "SELECT 1 AS found FROM store_paths WHERE id = ?1",
+    [id],
+  );
+
+  return stillExists !== null;
 }
 
 export async function deletePrScope(
@@ -435,7 +440,7 @@ export async function evictExpiredPrScopes(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
-  onEvicted?: (keys: StorePathKey[]) => void | Promise<void>,
+  evictedOut?: StorePathKey[],
 ): Promise<number> {
   const hasExpired = await db.first<{ found: number }>(
     "SELECT 1 AS found FROM pr_scopes WHERE updated_at < ?1 LIMIT 1",
@@ -455,7 +460,7 @@ export async function evictExpiredPrScopes(
     return row?.count ?? 0;
   }
 
-  const wantRows = Boolean(onEvicted);
+  const wantRows = evictedOut !== undefined;
   const [pathsRes] = await db.batch([
     {
       sql: `DELETE FROM store_paths WHERE scope IN (${expiredSubquery}) RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
@@ -467,25 +472,30 @@ export async function evictExpiredPrScopes(
       params: [cutoffTs],
     },
   ]);
-  if (onEvicted && pathsRes?.rows?.length) {
-    await onEvicted(pathsRes.rows as unknown as StorePathKey[]);
+  if (evictedOut && pathsRes?.rows?.length) {
+    evictedOut.push(...(pathsRes.rows as unknown as StorePathKey[]));
   }
 
   return pathsRes?.changes ?? 0;
+}
+
+export interface EvictMainPathsResult {
+  removed: number;
+  aborted: boolean;
 }
 
 export async function evictStaleMainPaths(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
-  onEvicted?: (keys: StorePathKey[]) => void | Promise<void>,
-): Promise<number> {
+  evictedOut?: StorePathKey[],
+): Promise<EvictMainPathsResult> {
   const hasStale = await db.first<{ found: number }>(
     "SELECT 1 AS found FROM store_paths WHERE scope = 'main' AND last_accessed_at < ?1 LIMIT 1",
     [cutoffTs],
   );
   if (!hasStale) {
-    return 0;
+    return { removed: 0, aborted: false };
   }
 
   const epochRow = await db.first<{ commitEpoch: number }>(
@@ -505,25 +515,16 @@ export async function evictStaleMainPaths(
     last_accessed_at: number;
     references_json: string;
   }
-  let lastAccessedCursor: number | null = null;
-  let lastIdCursor = 0;
+  // Keyset-page by immutable id so concurrent last_accessed_at touches cannot skip live roots
+  let lastId = 0;
   for (;;) {
     const page: MainPathRow[] = await db.all<MainPathRow>(
-      lastAccessedCursor === null
-        ? `SELECT id, store_path, last_accessed_at, references_json
-           FROM store_paths
-           WHERE scope = 'main'
-           ORDER BY last_accessed_at DESC, id DESC
-           LIMIT ?1`
-        : `SELECT id, store_path, last_accessed_at, references_json
-           FROM store_paths
-           WHERE scope = 'main'
-             AND (last_accessed_at < ?1 OR (last_accessed_at = ?1 AND id < ?2))
-           ORDER BY last_accessed_at DESC, id DESC
-           LIMIT ?3`,
-      lastAccessedCursor === null
-        ? [EVICT_PAGE_SIZE]
-        : [lastAccessedCursor, lastIdCursor, EVICT_PAGE_SIZE],
+      `SELECT id, store_path, last_accessed_at, references_json
+       FROM store_paths
+       WHERE scope = 'main' AND id > ?1
+       ORDER BY id
+       LIMIT ?2`,
+      [lastId, EVICT_PAGE_SIZE],
     );
     for (const row of page) {
       nodes.push({
@@ -536,9 +537,7 @@ export async function evictStaleMainPaths(
     if (page.length < EVICT_PAGE_SIZE) {
       break;
     }
-    const tail = page.at(-1)!;
-    lastAccessedCursor = tail.last_accessed_at;
-    lastIdCursor = tail.id;
+    lastId = page.at(-1)!.id;
   }
 
   const byBasename = new Map(nodes.map((node, i) => [node.basename, i]));
@@ -628,10 +627,10 @@ export async function evictStaleMainPaths(
   }
 
   if (dryRun || (victimIds.length === 0 && refreshedByTs.size === 0)) {
-    return victimIds.length;
+    return { removed: victimIds.length, aborted: false };
   }
 
-  const wantRows = Boolean(onEvicted);
+  const wantRows = evictedOut !== undefined;
   const deleteStatements: SqlStatement[] = chunks(victimIds, bindChunk(db)).map(
     (chunk) => ({
       sql: `DELETE FROM store_paths
@@ -654,24 +653,28 @@ export async function evictStaleMainPaths(
   }
 
   let removed = 0;
-  const evictedKeys: StorePathKey[] = [];
   for (const batch of chunks(deleteStatements)) {
     const results = await db.batch(batch);
     for (const res of results) {
       removed += res.changes;
-      if (onEvicted && res.rows?.length) {
-        evictedKeys.push(...(res.rows as unknown as StorePathKey[]));
+      if (evictedOut && res.rows?.length) {
+        evictedOut.push(...(res.rows as unknown as StorePathKey[]));
       }
     }
   }
   for (const batch of chunks(refreshStatements)) {
     await db.batch(batch);
   }
-  if (onEvicted && evictedKeys.length > 0) {
-    await onEvicted(evictedKeys);
+
+  let aborted = false;
+  if (victimIds.length > 0 && removed < victimIds.length) {
+    const afterEpoch = await db.first<{ commitEpoch: number }>(
+      "SELECT commit_epoch AS commitEpoch FROM cache_stats WHERE id = 1",
+    );
+    aborted = (afterEpoch?.commitEpoch ?? 0) !== commitEpoch;
   }
 
-  return removed;
+  return { removed, aborted };
 }
 
 export async function countUnreferencedBlobs(
@@ -694,9 +697,9 @@ export const listUnreferencedBlobs = (
   db: SqlDatabase,
   ownerId: string,
   limit?: number,
-): Promise<UnreferencedBlobRecord[]> =>
-  db.all<UnreferencedBlobRecord>(
-    `SELECT ${BLOB_SELECT}, b.created_at AS createdAt
+): Promise<BlobRecord[]> =>
+  db.all<BlobRecord>(
+    `SELECT ${BLOB_SELECT}
      FROM blobs b
      WHERE b.owner_id = ?1
        AND b.ref_count = 0
@@ -921,21 +924,6 @@ export async function cacheBlobVersionIds(
   }
 
   return updated;
-}
-
-export async function deleteBlobIfUnreferenced(
-  db: SqlDatabase,
-  blobId: number,
-): Promise<boolean> {
-  const result = await db.run(
-    `DELETE FROM blobs
-     WHERE id = ?1
-       AND ref_count = 0
-       AND NOT EXISTS (SELECT 1 FROM store_paths WHERE blob_id = ?1)`,
-    [blobId],
-  );
-
-  return result.changes > 0;
 }
 
 export async function deleteBlobsIfUnreferenced(

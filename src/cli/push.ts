@@ -8,14 +8,18 @@ import { constants as zlibConstants, createZstdCompress } from "node:zlib";
 import type { Logger } from "clerc";
 import { ClercError, createLogger } from "clerc";
 
-import { readBody, stripTrailingSlash } from "../shared/format.ts";
+import {
+  parseRetryAfterMs,
+  readBody,
+  stripTrailingSlash,
+} from "../shared/format.ts";
 import {
   encodeHex,
   formatSha256NixBase32,
   normalizeReferences,
   storeHashFromPath,
 } from "../shared/nix-format.ts";
-import { OciClient } from "../shared/oci.ts";
+import { DEFAULT_UPLOAD_CHUNK_SIZE, OciClient } from "../shared/oci.ts";
 import type {
   CommitEntry,
   CommitRequest,
@@ -50,21 +54,9 @@ function appendBoundedStderr(current: string, chunk: Buffer): string {
   return next.length > maxStderrBytes ? next.slice(-maxStderrBytes) : next;
 }
 
-function parseRetryDelayMs(response: Response, attempt: number): number {
-  const header = response.headers.get("retry-after");
-  if (header) {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.ceil(seconds * 1000), maxRetryAfterMs);
-    }
-    const dateMs = Date.parse(header) - Date.now();
-    if (Number.isFinite(dateMs) && dateMs > 0) {
-      return Math.min(dateMs, maxRetryAfterMs);
-    }
-  }
-
-  return backoffDelayMs(attempt);
-}
+const parseRetryDelayMs = (response: Response, attempt: number): number =>
+  parseRetryAfterMs(response.headers.get("retry-after"), maxRetryAfterMs) ??
+  backoffDelayMs(attempt);
 
 function backoffDelayMs(attempt: number): number {
   const exp = Math.min(baseRetryDelayMs * 2 ** attempt, maxRetryDelayMs);
@@ -190,21 +182,30 @@ function isDirectStorePath(filePath: string): boolean {
   return rest.length > 0 && !rest.includes("/");
 }
 
-function resolveInputPath(input: string): string {
-  const normalized = input.replace(/\/+$/, "") || "/";
-  if (isDirectStorePath(normalized)) {
-    return normalized;
+function canonicalizeParent(filePath: string): string {
+  const abs = path.resolve(filePath);
+  const base = path.basename(abs);
+  if (!base || base === "." || base === "..") {
+    return fs.realpathSync(abs);
   }
 
-  let current = normalized;
+  return path.join(fs.realpathSync(path.dirname(abs)), base);
+}
+
+export function resolveInputPath(input: string): string {
+  let current = canonicalizeParent(input);
   for (let hops = 0; hops < 40; hops += 1) {
     if (isDirectStorePath(current)) {
+      fs.lstatSync(current);
+
       return current;
     }
     if (!fs.lstatSync(current).isSymbolicLink()) {
       return fs.realpathSync(current);
     }
-    current = path.resolve(path.dirname(current), fs.readlinkSync(current));
+    current = canonicalizeParent(
+      path.resolve(path.dirname(current), fs.readlinkSync(current)),
+    );
   }
 
   return fs.realpathSync(current);
@@ -557,6 +558,8 @@ async function uploadCompressedNar(
       getPushToken,
       compressedChunks(),
       () => encodeHex(fileSha256!),
+      DEFAULT_UPLOAD_CHUNK_SIZE,
+      signal,
     );
 
     return {
@@ -646,41 +649,21 @@ export function filterReachableFromBuiltOutputs(
   return closure.filter((item) => keep.has(item.path));
 }
 
-const rawToNixPathInfo = (
-  storePath: string,
-  item: RawPathInfo,
-): NixPathInfo => ({
-  path: storePath,
-  storeHash: storeHashFromPath(storePath),
-  narSize: item.narSize,
-  deriver: item.deriver ?? null,
-  ca: item.ca ?? null,
-  references: normalizeReferences(item.references ?? []),
-  signatures: item.signatures ?? [],
-});
-
 async function readPathInfoBatch(
   paths: readonly string[],
-  onEntry: (info: NixPathInfo) => void,
-): Promise<void> {
+): Promise<NixPathInfo[]> {
   const child = spawn("nix", ["path-info", "--json", "--recursive", ...paths], {
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout.setEncoding("utf8");
-
-  let childExited = false;
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {
     stderr = appendBoundedStderr(stderr, chunk);
   });
 
+  const chunks: Buffer[] = [];
   const childDone = new Promise<void>((resolve, reject) => {
-    child.on("error", (err) => {
-      childExited = true;
-      reject(err);
-    });
+    child.on("error", reject);
     child.on("close", (code, exitSignal) => {
-      childExited = true;
       if (code === 0) {
         resolve();
       } else {
@@ -692,126 +675,12 @@ async function readPathInfoBatch(
   });
   childDone.catch(() => {});
 
-  // Stream top-level JSON entries one at a time so huge closures never hit execFile maxBuffer
-  let container: "object" | "array" | null = null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  let keyBuf = "";
-  let readingKey = false;
-  let readingValue = false;
-  let valueBuf = "";
-  let itemBuf = "";
-
-  function flushObjectEntry(): void {
-    const rawValue = valueBuf.trim();
-    if (keyBuf && rawValue && rawValue !== "null") {
-      const parsed = JSON.parse(rawValue) as RawPathInfo;
-      onEntry(rawToNixPathInfo(JSON.parse(keyBuf) as string, parsed));
-    }
-    keyBuf = "";
-    valueBuf = "";
-    readingValue = false;
+  for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+    chunks.push(chunk);
   }
+  await childDone;
 
-  function flushArrayItem(): void {
-    const parsed = JSON.parse(itemBuf) as RawPathInfo;
-    if (!parsed.path) {
-      throw new Error("path-info array item missing `path` field");
-    }
-    onEntry(rawToNixPathInfo(parsed.path, parsed));
-    itemBuf = "";
-  }
-
-  function feed(chunk: string): void {
-    for (const ch of chunk) {
-      if (container === null) {
-        if (ch === "{") {
-          container = "object";
-          depth = 1;
-        } else if (ch === "[") {
-          container = "array";
-          depth = 1;
-        } else if (!/\s/.test(ch)) {
-          throw new Error(`unexpected token '${ch}' in nix path-info output`);
-        }
-
-        continue;
-      }
-
-      if (container === "object") {
-        if (readingValue) {
-          if (!inString && depth === 1 && (ch === "," || ch === "}")) {
-            flushObjectEntry();
-            if (ch === "}") {
-              depth = 0;
-            }
-
-            continue;
-          }
-          valueBuf += ch;
-        } else if (readingKey) {
-          keyBuf += ch;
-        } else if (depth === 1 && !inString) {
-          if (ch === '"') {
-            readingKey = true;
-            keyBuf = '"';
-          } else if (ch === ":") {
-            readingValue = true;
-            valueBuf = "";
-          } else if (ch === "}") {
-            depth = 0;
-          }
-        }
-      } else if (depth >= 2) {
-        itemBuf += ch;
-      } else if (!inString && ch === "{") {
-        itemBuf = "{";
-      }
-
-      if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === "\\") {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-          readingKey = false;
-        }
-
-        continue;
-      }
-
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{" || ch === "[") {
-        depth += 1;
-      } else if (ch === "}" || ch === "]") {
-        depth -= 1;
-        if (container === "array" && depth === 1 && itemBuf) {
-          flushArrayItem();
-        }
-      }
-    }
-  }
-
-  try {
-    for await (const chunk of child.stdout as AsyncIterable<string>) {
-      feed(chunk);
-    }
-    await childDone;
-  } catch (error) {
-    child.stdout.destroy();
-    if (!childExited) {
-      child.kill();
-    }
-    await childDone.catch(() => {});
-
-    throw error;
-  }
-  if (container === null || depth !== 0) {
-    throw new Error("truncated JSON in nix path-info output");
-  }
+  return parseNixPathInfoJson(Buffer.concat(chunks).toString("utf8"));
 }
 
 export async function runPush(options: PushOptions): Promise<void> {
@@ -828,12 +697,11 @@ export async function runPush(options: PushOptions): Promise<void> {
   // Batch path-info calls to stay under OS ARG_MAX limits on large closures
   const closureByPath = new Map<string, NixPathInfo>();
   for (let i = 0; i < rawPaths.length; i += pathInfoBatchSize) {
-    await readPathInfoBatch(
+    for (const item of await readPathInfoBatch(
       rawPaths.slice(i, i + pathInfoBatchSize),
-      (item) => {
-        closureByPath.set(item.path, item);
-      },
-    );
+    )) {
+      closureByPath.set(item.path, item);
+    }
   }
   const rawClosure = [...closureByPath.values()].sort((a, b) =>
     a.path.localeCompare(b.path),

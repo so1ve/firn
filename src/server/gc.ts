@@ -44,7 +44,10 @@ export interface RunGcOptions {
    * Omit (or pass 0) to run all maintenance phases immediately.
    */
   maintenanceIntervalSeconds?: number;
-  onPathsEvicted?: (keys: StorePathKey[]) => void | Promise<void>;
+  onPathsEvicted?: (
+    keys: StorePathKey[],
+    maxPurges: number,
+  ) => void | Promise<void>;
 }
 
 const isFirnNarVersion = (version: GhcrPackageVersion): boolean =>
@@ -543,7 +546,6 @@ async function gcUnreferencedBlobs(
       const absentBlobIds: number[] = [];
       const unknownDigests = new Set<string>();
       let unresolvedSkipped = 0;
-      let deferredNewerUnresolved = false;
 
       for (const blob of unknownBlobs) {
         unknownDigests.add(blob.manifestDigest);
@@ -554,17 +556,11 @@ async function gcUnreferencedBlobs(
             manifestDigest: blob.manifestDigest,
             blobId: blob.id,
           });
-        } else if (
-          listed.complete &&
-          (startPage === 1 || blob.createdAt < scanStartedAt)
-        ) {
+        } else if (listed.complete && startPage === 1) {
           absentBlobIds.push(blob.id);
         } else {
           state.report.blobs_skipped += 1;
           unresolvedSkipped += 1;
-          if (listed.complete && startPage > 1) {
-            deferredNewerUnresolved = true;
-          }
         }
       }
 
@@ -626,7 +622,7 @@ async function gcUnreferencedBlobs(
         }
         if (
           newlyCached > 0 ||
-          (listed.complete && startPage > 1 && deferredNewerUnresolved)
+          (listed.complete && startPage > 1 && unresolvedSkipped > 0)
         ) {
           state.report.scan_progressed = true;
         }
@@ -838,13 +834,16 @@ export async function runGc(
   const scheduleUpdates: Partial<GcScheduleState> = {};
 
   const onPathsEvicted = dryRun ? undefined : options.onPathsEvicted;
+  const evictedKeys: StorePathKey[] | undefined = onPathsEvicted
+    ? []
+    : undefined;
 
   try {
     report.pr_paths_removed = await evictExpiredPrScopes(
       db,
       now - config.gc.prTtlDays * SECONDS_PER_DAY,
       dryRun,
-      onPathsEvicted,
+      evictedKeys,
     );
   } catch (error) {
     if (dryRun) {
@@ -859,13 +858,14 @@ export async function runGc(
 
   if (runMainLru) {
     try {
-      report.main_paths_removed = await evictStaleMainPaths(
+      const lruResult = await evictStaleMainPaths(
         db,
         now - config.gc.mainLruDays * SECONDS_PER_DAY,
         dryRun,
-        onPathsEvicted,
+        evictedKeys,
       );
-      if (!dryRun) {
+      report.main_paths_removed = lruResult.removed;
+      if (!dryRun && !lruResult.aborted) {
         scheduleUpdates.lastMainLruAt = now;
       }
     } catch (error) {
@@ -902,6 +902,15 @@ export async function runGc(
     }
     if (Object.keys(scheduleUpdates).length > 0) {
       await recordGcScheduleState(db, scheduleUpdates);
+    }
+    if (onPathsEvicted && evictedKeys && evictedKeys.length > 0) {
+      const remainingBudget = Math.max(
+        0,
+        config.gc.maxSubrequests - state.subrequests,
+      );
+      if (remainingBudget > 0) {
+        await onPathsEvicted(evictedKeys, remainingBudget);
+      }
     }
   }
 

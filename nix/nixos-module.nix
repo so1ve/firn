@@ -94,7 +94,7 @@ in
       maxSubrequests = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
-        description = "Optional cap on GitHub API subrequests per GC run (unlimited by default when self-hosted).";
+        description = "Optional cap on GitHub API subrequests per GC run (defaults to 200 when self-hosted).";
       };
     };
 
@@ -139,7 +139,7 @@ in
     };
 
     libsqlUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr lib.types.nonEmptyStr;
       default = null;
       example = "libsql://firn-org.turso.io";
       description = "Optional Turso/libSQL URL. When unset, Firn uses a local SQLite database in StateDirectory.";

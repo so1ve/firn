@@ -41,7 +41,6 @@ import {
   cacheBlobVersionIds,
   cacheStats,
   commitEntries,
-  deleteBlobIfUnreferenced,
   deleteBlobsIfUnreferenced,
   deletePrScope,
   deleteStorePaths,
@@ -71,8 +70,7 @@ describe("portable Firn server & database adapters", () => {
       "0003_query_indexes.sql",
       "0004_drop_redundant_indexes.sql",
       "0005_gc_perf.sql",
-      "0006_gc_package_cursors.sql",
-      "0007_wave2_gc_indexes.sql",
+      "0006_gc_cursors_and_epochs.sql",
     ]);
     expect(migrations.every((m) => m.statements.length > 0)).toBeTruthy();
 
@@ -89,35 +87,35 @@ describe("portable Firn server & database adapters", () => {
       ),
     ).toBeTruthy();
 
-    const cursorMigration = migrations.find(
-      (m) => m.name === "0006_gc_package_cursors.sql",
+    const gcMigration = migrations.find(
+      (m) => m.name === "0006_gc_cursors_and_epochs.sql",
     )!;
 
     expect(
-      cursorMigration.statements.some((stmt) =>
+      gcMigration.statements.some((stmt) =>
         stmt.includes("idx_blobs_unreferenced"),
       ),
     ).toBeTruthy();
     expect(
-      cursorMigration.statements.some((stmt) =>
+      gcMigration.statements.some((stmt) =>
         stmt.includes("gc_package_cursors"),
       ),
     ).toBeTruthy();
-
-    const wave2Migration = migrations.find(
-      (m) => m.name === "0007_wave2_gc_indexes.sql",
-    )!;
-
     expect(
-      wave2Migration.statements.some((stmt) =>
+      gcMigration.statements.some((stmt) =>
         stmt.includes("idx_store_paths_scope_accessed"),
       ),
     ).toBeTruthy();
     expect(
-      wave2Migration.statements.some((stmt) => stmt.includes("commit_epoch")),
+      gcMigration.statements.some((stmt) =>
+        stmt.includes("idx_store_paths_scope_id"),
+      ),
     ).toBeTruthy();
     expect(
-      wave2Migration.statements.some((stmt) => stmt.includes("blobs_epoch")),
+      gcMigration.statements.some((stmt) => stmt.includes("commit_epoch")),
+    ).toBeTruthy();
+    expect(
+      gcMigration.statements.some((stmt) => stmt.includes("blobs_epoch")),
     ).toBeTruthy();
   });
 
@@ -237,10 +235,13 @@ describe("portable Firn server & database adapters", () => {
 
       expect(unref).toHaveLength(1);
       expect(unref[0]?.ghcrVersionId).toBe(4242);
-      await expect(
-        deleteBlobIfUnreferenced(db, unref[0].id),
-      ).resolves.toBeTruthy();
-      await expect(evictStaleMainPaths(db, now + 100, false)).resolves.toBe(0);
+      await expect(deleteBlobsIfUnreferenced(db, [unref[0].id])).resolves.toBe(
+        1,
+      );
+      await expect(evictStaleMainPaths(db, now + 100, false)).resolves.toEqual({
+        removed: 0,
+        aborted: false,
+      });
     } finally {
       db.close();
     }
@@ -577,7 +578,7 @@ describe("portable Firn server & database adapters", () => {
         /^cache\.cli-test-1:/,
       );
       expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
-      expect(migrateOut.stdout).toContain("Applied 7 migration(s)");
+      expect(migrateOut.stdout).toContain("Applied 6 migration(s)");
 
       const runCliError = (
         args: string[],
@@ -1392,7 +1393,9 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
+        { removed: 0, aborted: false },
+      );
       expect(mainScans).toBe(0);
 
       await commitEntries(trackedDb, [
@@ -1439,7 +1442,9 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(1);
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
+        { removed: 1, aborted: false },
+      );
       expect(mainScans).toBe(1);
       await expect(
         getNarInfo(db, MAIN_SCOPE, liveHash),
@@ -1488,20 +1493,24 @@ describe("portable Firn server & database adapters", () => {
         },
       ]);
 
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
+        { removed: 0, aborted: false },
+      );
       expect(mainScans).toBe(2);
       expect(
         (await getNarInfo(db, MAIN_SCOPE, retainedDepHash))?.lastAccessedAt,
       ).toBe(1000);
 
       // Next run short-circuits with zero full-table scans.
-      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toBe(0);
+      await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
+        { removed: 0, aborted: false },
+      );
       expect(mainScans).toBe(2);
 
       // Once the live root itself becomes stale, the entire closure expires together.
-      await expect(evictStaleMainPaths(trackedDb, 1001, false)).resolves.toBe(
-        3,
-      );
+      await expect(
+        evictStaleMainPaths(trackedDb, 1001, false),
+      ).resolves.toEqual({ removed: 3, aborted: false });
     } finally {
       db.close();
     }
@@ -1651,7 +1660,10 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       // Active PR pins its main dependency (h2) even though h2 is older than cutoff; h1 is evicted.
-      await expect(evictStaleMainPaths(db, 300, false)).resolves.toBe(1);
+      await expect(evictStaleMainPaths(db, 300, false)).resolves.toEqual({
+        removed: 1,
+        aborted: false,
+      });
       await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
       await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
 
@@ -1755,7 +1767,7 @@ describe("portable Firn server & database adapters", () => {
 
     const hashA = "a".repeat(32);
     const hashB = "b".repeat(32);
-    for (const bad of [" ", "\n", "\r", "\0", "\u007F", "é"]) {
+    for (const bad of [" ", "\n", "\r", "\0", "\u007F", "é", ";", ","]) {
       expect(() =>
         storePathBasename(`/nix/store/${hashA}-bad${bad}name`),
       ).toThrow(/invalid Nix store path/);
@@ -2121,7 +2133,10 @@ describe("portable Firn server & database adapters", () => {
         },
       };
 
-      await expect(evictStaleMainPaths(raceDb, 2000, false)).resolves.toBe(0);
+      await expect(evictStaleMainPaths(raceDb, 2000, false)).resolves.toEqual({
+        removed: 0,
+        aborted: true,
+      });
       await expect(
         getNarInfo(db, MAIN_SCOPE, String(2).padStart(32, "a")),
       ).resolves.not.toBeNull();

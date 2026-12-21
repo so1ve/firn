@@ -377,10 +377,12 @@ function cachedConfigMatches(
   if (values[0] !== defaultMax) {
     return false;
   }
-  for (const [i, CONFIG_ENV_KEY] of CONFIG_ENV_KEYS.entries()) {
-    if (values[i + 1] !== env[CONFIG_ENV_KEY]) {
+  let idx = 1;
+  for (const key of CONFIG_ENV_KEYS) {
+    if (values[idx] !== env[key]) {
       return false;
     }
+    idx += 1;
   }
 
   return true;

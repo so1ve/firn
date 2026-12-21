@@ -2,7 +2,7 @@
   const TOKEN_KEY = "firn_admin_token";
   const MAX_UI_GC_ROUNDS = 2000;
   const maxHttpRetries = 5;
-  const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
+  const retryableStatuses = new Set([429, 503]);
   const armTimers = new WeakMap();
   const copyTimers = new WeakMap();
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -46,11 +46,13 @@
   }
 
   function retryDelayMs(res, attempt) {
-    const header = res.headers.get("retry-after");
+    const header = res.headers.get("retry-after")?.trim();
     if (header) {
-      const seconds = Number(header);
-      if (Number.isFinite(seconds) && seconds >= 0) {
-        return Math.min(Math.ceil(seconds * 1000), 15_000);
+      if (/^\d+(?:\.\d+)?$/.test(header)) {
+        const seconds = Number(header);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          return Math.min(Math.ceil(seconds * 1000), 15_000);
+        }
       }
       const dateMs = Date.parse(header) - Date.now();
       if (Number.isFinite(dateMs) && dateMs > 0) {
@@ -63,9 +65,13 @@
 
   async function adminFetch(url, method) {
     for (let attempt = 0; ; attempt += 1) {
+      const token = getToken();
+      if (!token) {
+        throw new Error("Admin session locked");
+      }
       const res = await fetch(url, {
         method,
-        headers: { Authorization: `Bearer ${getToken()}` },
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
         return res.json();
@@ -189,7 +195,6 @@
   let filterTimer = null;
   let activeController = null;
   let overviewController = null;
-  let overviewGen = 0;
 
   function buildFilterParams() {
     const params = new URLSearchParams();
@@ -236,7 +241,6 @@
     overviewController?.abort();
     const controller = new AbortController();
     overviewController = controller;
-    const gen = ++overviewGen;
 
     try {
       const res = await fetch("/api/v1/public/overview", {
@@ -250,7 +254,7 @@
         return false;
       }
       const data = await res.json();
-      if (gen !== overviewGen || controller.signal.aborted) {
+      if (controller.signal.aborted) {
         return false;
       }
       for (const [selector, html] of [
@@ -334,7 +338,7 @@
       syncAdminVisibility(pathsBody);
       pathsStatus.textContent = `${res.headers.get("X-Firn-Count") ?? 0} shown`;
     } catch (error) {
-      if (error?.name === "AbortError") {
+      if (controller.signal.aborted || error?.name === "AbortError") {
         return;
       }
       pathsStatus.textContent = "";
@@ -576,6 +580,7 @@
 
         const dataChanged =
           step.blobs_deleted > 0 ||
+          step.blobs_blocked > 0 ||
           step.pr_paths_removed > 0 ||
           step.main_paths_removed > 0;
         const madeProgress = dataChanged || Boolean(step.scan_progressed);
@@ -618,7 +623,9 @@
         await refreshAfterMutation();
       }
     } catch (error) {
-      showNotice("admin-notice", errMsg(error), "error");
+      if (getToken()) {
+        showNotice("admin-notice", errMsg(error), "error");
+      }
     } finally {
       setGcDisabled(false);
     }

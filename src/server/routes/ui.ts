@@ -96,7 +96,7 @@ export async function respondWithStorePaths(
   db: SqlDatabase = c.get("db"),
 ): Promise<Response> {
   const owner = parseOwnerQuery(c);
-  const scope = c.req.query("scope") || null;
+  const scope = c.req.query("scope")?.trim() || null;
   const query = c.req.query("q")?.trim() || null;
   const sort = c.req.query("sort") || "accessed";
   if (sort !== "accessed" && sort !== "size") {

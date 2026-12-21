@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { PushHttpError, runPush } from "../src/cli/push.ts";
+import { PushHttpError, resolveInputPath, runPush } from "../src/cli/push.ts";
 import {
   errorMessage,
   getInput,
@@ -11,8 +11,15 @@ import {
   removeTempFiles,
 } from "./common.ts";
 
-const existsForPush = (storePath: string): boolean =>
-  pathExists(storePath, !storePath.startsWith("/nix/store/"));
+function existsForPush(storePath: string): boolean {
+  try {
+    resolveInputPath(storePath);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function main(): Promise<void> {
   if (getState("should_push") !== "true") {
