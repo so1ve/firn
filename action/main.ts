@@ -133,6 +133,7 @@ function configureNix(
 
 function skipPush(message: string): void {
   console.log(message);
+  exportEnv("FIRN_PATHS_FILE", os.devNull);
   saveState("should_push", "false");
 }
 
