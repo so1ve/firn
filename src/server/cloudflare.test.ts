@@ -1316,6 +1316,127 @@ describe("firn worker", () => {
     expect(installPullTokenCalls).toBe(installBeforeMissing + 1);
   });
 
+  it("falls back to GITHUB_PACKAGES_TOKEN when GHCR rejects GitHub App pull tokens on unlinked private packages", async () => {
+    testEnv.GITHUB_PACKAGES_TOKEN = "ghp_pull_fallback_pat";
+    const expectedPatBasic = `Basic ${btoa("x-access-token:ghp_pull_fallback_pat")}`;
+    const baseFetch = createMockFetch(rsa.jwk, store);
+
+    let anonPullTokenCalls = 0;
+    let installPullTokenCalls = 0;
+    let patPullTokenCalls = 0;
+    let expireFirstPatBlob = false;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        const scope = url.searchParams.get("scope") ?? "";
+
+        if (
+          url.pathname === "/token" &&
+          scope.includes("so1ve/unlinked-private-cache")
+        ) {
+          const authHeader = req.headers.get("authorization") ?? "";
+          if (!authHeader) {
+            anonPullTokenCalls += 1;
+
+            return Response.json({ token: "anon-unlinked-token" });
+          }
+          if (authHeader === expectedPatBasic) {
+            patPullTokenCalls += 1;
+
+            return Response.json({
+              token: `pat-pull-token-${patPullTokenCalls}`,
+            });
+          }
+          installPullTokenCalls += 1;
+
+          return Response.json({
+            token: `install-unlinked-token-${installPullTokenCalls}`,
+          });
+        }
+
+        if (url.pathname.startsWith("/v2/so1ve/unlinked-private-cache/")) {
+          const authHeader = req.headers.get("authorization") ?? "";
+          if (
+            authHeader === "Bearer anon-unlinked-token" ||
+            authHeader.startsWith("Bearer install-unlinked-token-")
+          ) {
+            return Response.json(
+              {
+                errors: [
+                  { code: "MANIFEST_UNKNOWN", message: "manifest unknown" },
+                ],
+              },
+              { status: 404 },
+            );
+          }
+          if (
+            url.pathname.includes("/blobs/") &&
+            authHeader === "Bearer pat-pull-token-1" &&
+            expireFirstPatBlob
+          ) {
+            expireFirstPatBlob = false;
+
+            return new Response("expired", { status: 401 });
+          }
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const jwt = await issueOidcJwt({ repository: "so1ve/unlinked-private" });
+    const bytes = encoder.encode("unlinked-private-nar");
+    const artifact = await seedMockOciArtifact(
+      "so1ve/unlinked-private-cache",
+      bytes,
+    );
+    const narHash = formatSha256NixBase32(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    );
+
+    const commitRes = await callWorker("/api/v1/uploads/commit", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entries: [
+          {
+            store_path: "/nix/store/55555555555555555555555555555555-unlinked",
+            nar_hash: narHash,
+            nar_size: bytes.length,
+            file_hash: artifact.fileHash,
+            file_size: bytes.length,
+            manifest_digest: artifact.manifestDigest,
+            blob_digest: artifact.blobHex,
+            references: [],
+          },
+        ],
+      } satisfies CommitRequest),
+    });
+
+    expect(commitRes.status).toBe(200);
+    expect(anonPullTokenCalls).toBe(1);
+    expect(installPullTokenCalls).toBe(1);
+    expect(patPullTokenCalls).toBe(1);
+
+    // Subsequent NAR download starts directly at PAT mode and refreshes on 401.
+    expireFirstPatBlob = true;
+    const narRes = await callWorker(`/nar/${artifact.blobHex}.nar.zst`);
+
+    expect(narRes.status).toBe(302);
+    expect(narRes.headers.get("location")).toContain(
+      "/cdn/so1ve/unlinked-private-cache/sha256:",
+    );
+    expect(anonPullTokenCalls).toBe(1);
+    expect(installPullTokenCalls).toBe(1);
+    expect(patPullTokenCalls).toBe(2);
+  });
+
   it("stops GHCR version listing early and reuses cached ghcr_version_id across GC rounds", async () => {
     const baseFetch = createMockFetch(rsa.jwk, store);
     let versionsListCalls = 0;
