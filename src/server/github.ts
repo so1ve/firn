@@ -34,6 +34,7 @@ const INSTALLATION_TOKEN_FALLBACK_TTL_MS = 5 * 60_000;
 const INSTALLATION_TOKEN_CACHE_MAX_SIZE = 128;
 const PULL_TOKEN_FALLBACK_TTL_MS = 4 * 60_000;
 const PULL_TOKEN_CACHE_MAX_SIZE = 512;
+const PRIVATE_REPOS_MAX_SIZE = 512;
 const MAX_GHCR_GET_RETRIES = 2;
 const BASE_GHCR_RETRY_DELAY_MS = 250;
 const MAX_GHCR_RETRY_DELAY_MS = 5000;
@@ -58,7 +59,6 @@ function createExpiringCache<V extends ExpiringEntry>(maxSize: number) {
 
   return {
     get: (key: string): V | undefined => entries.get(key),
-    has: (key: string): boolean => entries.has(key),
     getOrLoad(
       key: string,
       forceRefresh: boolean,
@@ -109,6 +109,18 @@ const installationTokenCache = createExpiringCache<CachedToken>(
 const pullTokenCache = createExpiringCache<CachedToken>(
   PULL_TOKEN_CACHE_MAX_SIZE,
 );
+const privateRepos = new Set<string>();
+
+function rememberPrivateRepo(key: string): void {
+  privateRepos.delete(key);
+  privateRepos.add(key);
+  while (privateRepos.size > PRIVATE_REPOS_MAX_SIZE) {
+    privateRepos.delete(privateRepos.values().next().value!);
+  }
+}
+
+const isFreshCacheEntry = (entry: ExpiringEntry | undefined): boolean =>
+  entry !== undefined && entry.expiresAtMs > Date.now();
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -136,8 +148,11 @@ export interface MintInstallationTokenOptions {
   onRequest?: () => void;
 }
 
-export interface AcquirePullTokenOptions {
-  forceRefresh?: boolean;
+export interface PullTokenSession {
+  run: <T>(
+    operation: (pullToken: string) => Promise<T>,
+    onOperationError?: (error: unknown) => never,
+  ) => Promise<T>;
 }
 
 export interface VerifiedOidcIdentity {
@@ -624,14 +639,49 @@ async function fetchCachedPullToken(
   return entry.token;
 }
 
-export async function acquirePullToken(
+interface PullToken {
+  token: string;
+  mode: "anonymous" | "installation";
+  cached: boolean;
+}
+
+const isOciAuthStatus = (status: number): boolean =>
+  status === 401 || status === 403;
+
+// GHCR returns 200 for anonymous /token requests on private packages and then
+// hides them behind 404 MANIFEST_UNKNOWN/NAME_UNKNOWN (or 401/403) on /v2/*.
+const isOciPrivateFallbackStatus = (status: number): boolean =>
+  isOciAuthStatus(status) || status === 404;
+
+function failOperation(
+  error: unknown,
+  onOperationError?: (error: unknown) => never,
+): never {
+  if (onOperationError) {
+    onOperationError(error);
+  }
+
+  throw error;
+}
+
+async function runMappedOperation<T>(
+  operation: (pullToken: string) => Promise<T>,
+  token: string,
+  onOperationError?: (error: unknown) => never,
+): Promise<T> {
+  try {
+    return await operation(token);
+  } catch (error) {
+    failOperation(error, onOperationError);
+  }
+}
+
+export function createPullTokenSession(
   config: LoadedConfig,
   owner: LoadedOwner | undefined,
   oci: OciClient,
   repository: string,
-  options: AcquirePullTokenOptions = {},
-): Promise<string> {
-  const forceRefresh = Boolean(options.forceRefresh);
+): PullTokenSession {
   const prefix = `${stripTrailingSlash(config.registryUrl)}\0${repository}`;
   const canUseInstall = Boolean(
     owner && config.githubApp && owner.githubInstallationId !== null,
@@ -640,35 +690,153 @@ export async function acquirePullToken(
     ? `${prefix}\0install:${config.githubApp!.appId}:${owner!.githubInstallationId}:${stripTrailingSlash(config.githubApiUrl)}`
     : null;
   const anonKey = `${prefix}\0anon`;
-  const knownPrivate = installKey !== null && pullTokenCache.has(installKey);
 
-  if (knownPrivate) {
-    return fetchCachedPullToken(installKey, forceRefresh, () =>
+  let initialPromise: Promise<PullToken> | null = null;
+  let refreshedAnonPromise: Promise<PullToken> | null = null;
+  let installPromise: Promise<PullToken> | null = null;
+  let refreshedInstallPromise: Promise<PullToken> | null = null;
+
+  function loadAnon(forceRefresh: boolean): Promise<PullToken> {
+    const cached =
+      !forceRefresh && isFreshCacheEntry(pullTokenCache.get(anonKey));
+
+    return fetchCachedPullToken(anonKey, forceRefresh, () =>
+      oci.exchangeToken(repository, "pull"),
+    ).then((token) => ({ token, mode: "anonymous", cached }));
+  }
+
+  function loadInstall(forceRefresh: boolean): Promise<PullToken> {
+    const cached =
+      !forceRefresh && isFreshCacheEntry(pullTokenCache.get(installKey!));
+
+    return fetchCachedPullToken(installKey!, forceRefresh, () =>
       exchangeInstallationGhcrToken(config, owner!, oci, repository, "pull", {
         refresh: forceRefresh,
       }),
-    );
+    ).then((token) => ({ token, mode: "installation", cached }));
   }
 
-  try {
-    return await fetchCachedPullToken(anonKey, forceRefresh, () =>
-      oci.exchangeToken(repository, "pull"),
-    );
-  } catch (error) {
-    if (
-      !(error instanceof OciHttpError) ||
-      (error.status !== 401 && error.status !== 403) ||
-      !installKey
-    ) {
-      throw error;
+  function getInitial(): Promise<PullToken> {
+    if (installKey !== null && privateRepos.has(installKey)) {
+      initialPromise ??= loadInstall(false);
+
+      return initialPromise;
     }
 
-    return fetchCachedPullToken(installKey, forceRefresh, () =>
-      exchangeInstallationGhcrToken(config, owner!, oci, repository, "pull", {
-        refresh: forceRefresh,
-      }),
-    );
+    initialPromise ??= loadAnon(false).catch((error) => {
+      if (
+        !(error instanceof OciHttpError) ||
+        !isOciAuthStatus(error.status) ||
+        installKey === null
+      ) {
+        throw error;
+      }
+
+      return loadInstall(false).then((result) => {
+        rememberPrivateRepo(installKey);
+
+        return result;
+      });
+    });
+
+    return initialPromise;
   }
+
+  function getRefreshedAnon(): Promise<PullToken> {
+    refreshedAnonPromise ??= loadAnon(true);
+
+    return refreshedAnonPromise;
+  }
+
+  function getInstall(): Promise<PullToken> {
+    installPromise ??= loadInstall(false);
+
+    return installPromise;
+  }
+
+  function getRefreshedInstall(): Promise<PullToken> {
+    refreshedInstallPromise ??= loadInstall(true);
+
+    return refreshedInstallPromise;
+  }
+
+  return {
+    async run<T>(
+      operation: (pullToken: string) => Promise<T>,
+      onOperationError?: (error: unknown) => never,
+    ): Promise<T> {
+      const first = await getInitial();
+
+      try {
+        return await operation(first.token);
+      } catch (error) {
+        if (!(error instanceof OciHttpError)) {
+          failOperation(error, onOperationError);
+        }
+
+        if (first.mode === "installation") {
+          if (!isOciAuthStatus(error.status)) {
+            failOperation(error, onOperationError);
+          }
+          const fresh = await getRefreshedInstall();
+
+          return runMappedOperation(operation, fresh.token, onOperationError);
+        }
+
+        // Refresh a cached anonymous token on 401/403 before escalating so an
+        // expired public pull token does not mint an installation token.
+        if (
+          isOciAuthStatus(error.status) &&
+          (first.cached || installKey === null)
+        ) {
+          const freshAnon = await getRefreshedAnon();
+          try {
+            return await operation(freshAnon.token);
+          } catch (anonRetryError) {
+            if (
+              installKey === null ||
+              !(anonRetryError instanceof OciHttpError) ||
+              !isOciPrivateFallbackStatus(anonRetryError.status)
+            ) {
+              failOperation(anonRetryError, onOperationError);
+            }
+          }
+        } else if (
+          installKey === null ||
+          !isOciPrivateFallbackStatus(error.status)
+        ) {
+          failOperation(error, onOperationError);
+        }
+
+        // Only cache the repository as private once an authenticated OCI call
+        // succeeds, preventing genuine 404s on public repos from poisoning it.
+        const install = await getInstall();
+        try {
+          const result = await operation(install.token);
+          rememberPrivateRepo(installKey);
+
+          return result;
+        } catch (installError) {
+          if (
+            install.cached &&
+            installError instanceof OciHttpError &&
+            isOciAuthStatus(installError.status)
+          ) {
+            const freshInstall = await getRefreshedInstall();
+            const result = await runMappedOperation(
+              operation,
+              freshInstall.token,
+              onOperationError,
+            );
+            rememberPrivateRepo(installKey);
+
+            return result;
+          }
+          failOperation(installError, onOperationError);
+        }
+      }
+    },
+  };
 }
 
 function classifyDeleteError(

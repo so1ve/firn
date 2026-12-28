@@ -17,7 +17,7 @@ import {
   validateSha256Hex,
   validateStoreHash,
 } from "../../shared/nix-format.ts";
-import { OciClient, OciHttpError } from "../../shared/oci.ts";
+import { OciClient } from "../../shared/oci.ts";
 import type { PublicKeysResponse } from "../../shared/protocol.ts";
 import type { AppBindings, EdgeCache } from "../app.ts";
 import { isDatabaseOverloadedError, parsePrParams } from "../app.ts";
@@ -30,7 +30,7 @@ import {
   touchAccessedThrottled,
   touchBuildTraceAccessedThrottled,
 } from "../db.ts";
-import { acquirePullToken } from "../github.ts";
+import { createPullTokenSession } from "../github.ts";
 import { log } from "../log.ts";
 
 const CACHE_INFO_MAX_AGE = 3600;
@@ -486,30 +486,10 @@ async function serveNar(
   const oci = new OciClient(config.registryUrl);
   const repo = ghcrRepository(blob.ownerId, blob.ghcrPackage);
   const owner = config.ownersByName.get(blob.ownerId);
-  let pullToken = await acquirePullToken(config, owner, oci, repo);
-  let redirectUrl: string;
-  try {
-    redirectUrl = await oci.resolveBlobRedirect(
-      repo,
-      blob.blobDigest,
-      pullToken,
-    );
-  } catch (error) {
-    if (
-      !(error instanceof OciHttpError) ||
-      (error.status !== 401 && error.status !== 403)
-    ) {
-      throw error;
-    }
-    pullToken = await acquirePullToken(config, owner, oci, repo, {
-      forceRefresh: true,
-    });
-    redirectUrl = await oci.resolveBlobRedirect(
-      repo,
-      blob.blobDigest,
-      pullToken,
-    );
-  }
+  const pullAuth = createPullTokenSession(config, owner, oci, repo);
+  const redirectUrl = await pullAuth.run((token) =>
+    oci.resolveBlobRedirect(repo, blob.blobDigest, token),
+  );
   scheduleAccessTouch(c, blob.storePathId, blob.lastAccessedAt);
   c.header("Cache-Control", "no-store");
 

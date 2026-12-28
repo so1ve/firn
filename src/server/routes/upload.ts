@@ -15,7 +15,7 @@ import {
   validateSha256Hex,
   validateSha256NixBase32,
 } from "../../shared/nix-format.ts";
-import { OciClient, OciHttpError } from "../../shared/oci.ts";
+import { OciClient } from "../../shared/oci.ts";
 import type {
   BuildTraceKey,
   CommitBuildTraceEntry,
@@ -38,9 +38,10 @@ import {
   existingBuildTraces,
   existingStoreHashes,
 } from "../db.ts";
+import type { PullTokenSession } from "../github.ts";
 import {
-  acquirePullToken,
   constantTimeTokenMatches,
+  createPullTokenSession,
   exchangeInstallationGhcrToken,
   extractBearerToken,
   verifyOidcToken,
@@ -325,8 +326,7 @@ async function authenticate(
 async function verifyAndSign(
   oci: OciClient,
   repository: string,
-  pullToken: string,
-  refreshPullToken: () => Promise<string>,
+  pullAuth: PullTokenSession,
   config: LoadedConfig,
   auth: AuthenticatedUpload,
   entry: ParsedCommitEntry,
@@ -336,42 +336,22 @@ async function verifyAndSign(
   const verifyKey = `${entry.manifestDigest}\0${entry.blobDigest}\0${entry.fileSize}`;
   let pendingVerify = manifestChecks.get(verifyKey);
   if (!pendingVerify) {
-    pendingVerify = (async () => {
-      try {
-        await oci.verifyManifestAndBlob(
+    pendingVerify = pullAuth.run(
+      (token) =>
+        oci.verifyManifestAndBlob(
           repository,
           entry.manifestDigest,
           entry.blobDigest,
           entry.fileSize,
-          pullToken,
+          token,
+        ),
+      (error) => {
+        throw new HttpError(
+          400,
+          `GHCR verification failed: ${errorMessage(error)}`,
         );
-      } catch (error) {
-        if (
-          !(error instanceof OciHttpError) ||
-          (error.status !== 401 && error.status !== 403)
-        ) {
-          throw new HttpError(
-            400,
-            `GHCR verification failed: ${errorMessage(error)}`,
-          );
-        }
-        const freshToken = await refreshPullToken();
-        try {
-          await oci.verifyManifestAndBlob(
-            repository,
-            entry.manifestDigest,
-            entry.blobDigest,
-            entry.fileSize,
-            freshToken,
-          );
-        } catch (retryError) {
-          throw new HttpError(
-            400,
-            `GHCR verification failed: ${errorMessage(retryError)}`,
-          );
-        }
-      }
-    })();
+      },
+    );
     manifestChecks.set(verifyKey, pendingVerify);
   }
   await pendingVerify;
@@ -554,18 +534,7 @@ export async function handleUploadCommit(
   const repo = ghcrRepository(auth.owner.name, auth.ghcrPackage);
   const oci = new OciClient(config.registryUrl);
   const now = unixNow();
-  const pullToken =
-    entries.length > 0
-      ? await acquirePullToken(config, auth.owner, oci, repo)
-      : "";
-  let refreshedPullToken: Promise<string> | null = null;
-  function refreshPullToken(): Promise<string> {
-    refreshedPullToken ??= acquirePullToken(config, auth.owner, oci, repo, {
-      forceRefresh: true,
-    });
-
-    return refreshedPullToken;
-  }
+  const pullAuth = createPullTokenSession(config, auth.owner, oci, repo);
   const manifestChecks = new Map<string, Promise<void>>();
 
   const [records, buildTraces] = await Promise.all([
@@ -574,8 +543,7 @@ export async function handleUploadCommit(
         verifyAndSign(
           oci,
           repo,
-          pullToken,
-          refreshPullToken,
+          pullAuth,
           config,
           auth,
           entry,

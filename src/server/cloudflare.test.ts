@@ -1140,6 +1140,182 @@ describe("firn worker", () => {
     expect(installTokenCalls).toBe(1);
   });
 
+  it("escalates to GitHub App pull token when GHCR hides private packages behind 404 on anonymous pulls", async () => {
+    const baseFetch = createMockFetch(rsa.jwk, store);
+    let anonPullTokenCalls = 0;
+    let installPullTokenCalls = 0;
+    let anonManifestRejects = 0;
+    let expireFirstInstallBlob = false;
+
+    vi.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        const scope = url.searchParams.get("scope") ?? "";
+
+        if (url.pathname === "/token") {
+          const hasBasicAuth = Boolean(req.headers.get("authorization"));
+          if (scope.includes("so1ve/private-404-cache")) {
+            if (hasBasicAuth) {
+              installPullTokenCalls += 1;
+
+              return Response.json({
+                token: `install-pull-token-${installPullTokenCalls}`,
+              });
+            }
+            anonPullTokenCalls += 1;
+
+            return Response.json({ token: "anon-pull-token" });
+          }
+          if (scope.includes("so1ve/public-404-cache")) {
+            if (hasBasicAuth) {
+              installPullTokenCalls += 1;
+
+              return Response.json({
+                token: `public-install-token-${installPullTokenCalls}`,
+              });
+            }
+            anonPullTokenCalls += 1;
+
+            return Response.json({ token: "public-anon-token" });
+          }
+        }
+
+        if (url.pathname.startsWith("/v2/so1ve/private-404-cache/")) {
+          const authHeader = req.headers.get("authorization") ?? "";
+          if (authHeader === "Bearer anon-pull-token") {
+            anonManifestRejects += 1;
+
+            return Response.json(
+              {
+                errors: [
+                  { code: "MANIFEST_UNKNOWN", message: "manifest unknown" },
+                ],
+              },
+              { status: 404 },
+            );
+          }
+          if (
+            url.pathname.includes("/blobs/") &&
+            authHeader === "Bearer install-pull-token-1" &&
+            expireFirstInstallBlob
+          ) {
+            expireFirstInstallBlob = false;
+
+            return new Response("expired", { status: 401 });
+          }
+        }
+
+        return baseFetch(input, init);
+      },
+    );
+
+    const jwt = await issueOidcJwt({ repository: "so1ve/private-404" });
+    const bytesA = encoder.encode("private-404-payload-a");
+    const bytesB = encoder.encode("private-404-payload-b");
+    const [artA, artB] = await Promise.all([
+      seedMockOciArtifact("so1ve/private-404-cache", bytesA),
+      seedMockOciArtifact("so1ve/private-404-cache", bytesB),
+    ]);
+    const [narHashA, narHashB] = await Promise.all([
+      crypto.subtle
+        .digest("SHA-256", bytesA)
+        .then((buf) => formatSha256NixBase32(new Uint8Array(buf))),
+      crypto.subtle
+        .digest("SHA-256", bytesB)
+        .then((buf) => formatSha256NixBase32(new Uint8Array(buf))),
+    ]);
+
+    const commitRes = await callWorker("/api/v1/uploads/commit", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${jwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entries: [
+          {
+            store_path: "/nix/store/11111111111111111111111111111111-priv-a",
+            nar_hash: narHashA,
+            nar_size: bytesA.length,
+            file_hash: artA.fileHash,
+            file_size: bytesA.length,
+            manifest_digest: artA.manifestDigest,
+            blob_digest: artA.blobHex,
+            references: [],
+          },
+          {
+            store_path: "/nix/store/22222222222222222222222222222222-priv-b",
+            nar_hash: narHashB,
+            nar_size: bytesB.length,
+            file_hash: artB.fileHash,
+            file_size: bytesB.length,
+            manifest_digest: artB.manifestDigest,
+            blob_digest: artB.blobHex,
+            references: [],
+          },
+        ],
+      } satisfies CommitRequest),
+    });
+
+    expect(commitRes.status).toBe(200);
+    // Both concurrent entries share one anonymous attempt and one installation escalation.
+    expect(anonPullTokenCalls).toBe(1);
+    expect(anonManifestRejects).toBe(2);
+    expect(installPullTokenCalls).toBe(1);
+
+    // Subsequent NAR download skips anonymous token completely and refreshes on 401.
+    expireFirstInstallBlob = true;
+    const narRes = await callWorker(`/nar/${artA.blobHex}.nar.zst`);
+
+    expect(narRes.status).toBe(302);
+    expect(narRes.headers.get("location")).toContain(
+      "/cdn/so1ve/private-404-cache/sha256:",
+    );
+    expect(anonPullTokenCalls).toBe(1);
+    expect(installPullTokenCalls).toBe(2);
+
+    // A genuine 404 on a public repo must not mark the public repo as private.
+    const publicJwt = await issueOidcJwt({ repository: "so1ve/public-404" });
+    const { blobHex: publicBlobHex } = await uploadAndCommit(
+      publicJwt,
+      "so1ve/public-404-cache",
+      "/nix/store/33333333333333333333333333333333-pub-ok",
+      "public-payload",
+    );
+    const installBeforeMissing = installPullTokenCalls;
+    const missingCommitRes = await callWorker("/api/v1/uploads/commit", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${publicJwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entries: [
+          {
+            store_path: "/nix/store/44444444444444444444444444444444-pub-miss",
+            nar_hash: narHashA,
+            nar_size: bytesA.length,
+            file_hash: artA.fileHash,
+            file_size: bytesA.length,
+            manifest_digest: `sha256:${"9".repeat(64)}`,
+            blob_digest: "9".repeat(64),
+            references: [],
+          },
+        ],
+      } satisfies CommitRequest),
+    });
+
+    expect(missingCommitRes.status).toBe(400);
+    expect(installPullTokenCalls).toBe(installBeforeMissing + 1);
+
+    const publicNarRes = await callWorker(`/nar/${publicBlobHex}.nar.zst`);
+
+    expect(publicNarRes.status).toBe(302);
+    expect(installPullTokenCalls).toBe(installBeforeMissing + 1);
+  });
+
   it("stops GHCR version listing early and reuses cached ghcr_version_id across GC rounds", async () => {
     const baseFetch = createMockFetch(rsa.jwk, store);
     let versionsListCalls = 0;
